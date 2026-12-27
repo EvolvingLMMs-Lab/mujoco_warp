@@ -63,6 +63,8 @@ class VolumeData:
 
 @wp.struct
 class MeshData:
+  center: wp.vec3
+  half: wp.vec3
   nmeshface: int
   surface: wp.uint64
   mesh_vertadr: wp.array[int]
@@ -582,27 +584,17 @@ def sdf_grad(
 
 
 @wp.func
-def clearance(
-  # In:
-  type1: int,
-  p1: wp.vec3,
-  p2: wp.vec3,
-  s1: vec_pluginattr,
-  s2: vec_pluginattr,
-  sdf_type1: int,
-  sdf_type2: int,
-  sfd_intersection: bool,
-  volume_data1: VolumeData,
-  volume_data2: VolumeData,
-  mesh_data1: MeshData,
-  mesh_data2: MeshData,
-) -> float:
-  sdf1 = sdf(type1, p1, s1, sdf_type1, volume_data1, mesh_data1)
-  sdf2 = sdf(GeomType.SDF, p2, s2, sdf_type2, volume_data2, mesh_data2)
-  if sfd_intersection:
-    return wp.max(sdf1, sdf2)
-  else:
-    return sdf1 + sdf2 + wp.abs(wp.max(sdf1, sdf2))
+def _objective(a: float, b: float, intersection: bool) -> float:
+  if intersection:
+    return wp.max(a, b)
+  return a + b + wp.abs(wp.max(a, b))
+
+
+@wp.func
+def _mesh_lower_bound(mesh: MeshData, p: wp.vec3) -> float:
+  # A shape contained in the local AABB cannot have a smaller signed distance.
+  q = wp.abs(p - mesh.center) - mesh.half
+  return wp.length(wp.max(q, wp.vec3(0.0))) + wp.min(wp.max(q), 0.0)
 
 
 @wp.func
@@ -619,27 +611,22 @@ def compute_grad(
   volume_data2: VolumeData,
   mesh_data1: MeshData,
   mesh_data2: MeshData,
-) -> wp.vec3:
-  A = sdf(type1, p1, params.attr1, sdf_type1, volume_data1, mesh_data1)
+) -> Tuple[wp.vec3, float]:
+  # A refillable mesh has no persistent surface index. Reuse its nearest
+  # feature for the gradient and the initial line-search objective.
+  if type1 == GeomType.MESH and mesh_data1.valid:
+    A, grad1 = _mesh_distance(mesh_data1, p1)
+  else:
+    A = sdf(type1, p1, params.attr1, sdf_type1, volume_data1, mesh_data1)
+    grad1 = sdf_grad(type1, p1, params.attr1, sdf_type1, volume_data1, mesh_data1)
   B = sdf(GeomType.SDF, p2, params.attr2, sdf_type2, volume_data2, mesh_data2)
-  grad1 = sdf_grad(type1, p1, params.attr1, sdf_type1, volume_data1, mesh_data1)
   grad2 = sdf_grad(GeomType.SDF, p2, params.attr2, sdf_type2, volume_data2, mesh_data2)
   grad1_transformed = wp.transpose(params.rel_mat) * grad1
-  if sfd_intersection:
-    if A > B:
-      return grad1_transformed
-    else:
-      return grad2
-  else:
-    gradient = grad2 + grad1_transformed
-    max_val = wp.max(A, B)
-    if A > B:
-      max_grad = grad1_transformed
-    else:
-      max_grad = grad2
-    sign = wp.sign(max_val)
-    gradient += max_grad * sign
-    return gradient
+  max_grad = grad1_transformed if A > B else grad2
+  gradient = max_grad
+  if not sfd_intersection:
+    gradient = grad2 + grad1_transformed + max_grad * wp.sign(wp.max(A, B))
+  return gradient, _objective(A, B, sfd_intersection)
 
 
 @wp.func
@@ -665,22 +652,8 @@ def gradient_step(
     alpha = float(2.0)
     x2 = wp.vec3(x[0], x[1], x[2])
     x1 = params.rel_mat * x2 + params.rel_pos
-    grad = compute_grad(
+    grad, dist0 = compute_grad(
       type1, x1, x2, params, sdf_type1, sdf_type2, sfd_intersection, volume_data1, volume_data2, mesh_data1, mesh_data2
-    )
-    dist0 = clearance(
-      type1,
-      x1,
-      x,
-      params.attr1,
-      params.attr2,
-      sdf_type1,
-      sdf_type2,
-      sfd_intersection,
-      volume_data1,
-      volume_data2,
-      mesh_data1,
-      mesh_data2,
     )
     grad_dot = wp.dot(grad, grad)
     if grad_dot < 1e-12:
@@ -691,20 +664,15 @@ def gradient_step(
       wolfe *= rho
       x = x2 - grad * alpha
       x1 = params.rel_mat * x + params.rel_pos
-      dist = clearance(
-        type1,
-        x1,
-        x,
-        params.attr1,
-        params.attr2,
-        sdf_type1,
-        sdf_type2,
-        sfd_intersection,
-        volume_data1,
-        volume_data2,
-        mesh_data1,
-        mesh_data2,
-      )
+      b = sdf(GeomType.SDF, x, params.attr2, sdf_type2, volume_data2, mesh_data2)
+      if type1 == GeomType.MESH and mesh_data1.valid and mesh_data1.surface == wp.uint64(0) and alpha > amin:
+        # Both objectives are nondecreasing in the mesh distance. Skip only
+        # definite rejections. The minimum step always needs the exact value.
+        lower = _objective(_mesh_lower_bound(mesh_data1, x1), b, sfd_intersection)
+        if lower - dist0 > wolfe + 1.0e-5:
+          continue
+      a = sdf(type1, x1, params.attr1, sdf_type1, volume_data1, mesh_data1)
+      dist = _objective(a, b, sfd_intersection)
       if alpha <= amin or (dist - dist0) <= wolfe:
         break
     if dist > dist0:
@@ -895,10 +863,10 @@ def _sdf_narrowphase(
 
   g1_to_g2_rot = wp.transpose(geom1.rot) * geom2.rot
   g1_to_g2_pos = wp.transpose(geom1.rot) * (geom2.pos - geom1.pos)
-  aabb_pos = geom_aabb[aabb_id, g1, 0]
-  aabb_size = geom_aabb[aabb_id, g1, 1]
+  center1 = geom_aabb[aabb_id, g1, 0]
+  half1 = geom_aabb[aabb_id, g1, 1]
   identity = wp.identity(3, dtype=float)
-  aabb1 = transform_aabb(aabb_pos, aabb_size, wp.vec3(0.0), identity)
+  aabb1 = transform_aabb(center1, half1, wp.vec3(0.0), identity)
   aabb_pos = geom_aabb[aabb_id, g2, 0]
   aabb_size = geom_aabb[aabb_id, g2, 1]
   aabb2 = transform_aabb(aabb_pos, aabb_size, g1_to_g2_pos, g1_to_g2_rot)
@@ -939,6 +907,8 @@ def _sdf_narrowphase(
     geom_dataid[dataid_setid, g2],
   )
 
+  mesh_data1.center = center1
+  mesh_data1.half = half1
   mesh_data1.nmeshface = nmeshface
   mesh_data1.mesh_vertadr = mesh_vertadr
   mesh_data1.mesh_vert = mesh_vert
