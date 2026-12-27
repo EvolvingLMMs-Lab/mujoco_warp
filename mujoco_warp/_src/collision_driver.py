@@ -13,7 +13,7 @@
 # limitations under the License.
 # ==============================================================================
 
-from typing import Optional
+from typing import Any, Optional
 
 import warp as wp
 
@@ -420,6 +420,53 @@ def _sap_project(opt_broadphase: int):
   return sap_project
 
 
+_INT32_MAX = (1 << 31) - 1
+
+
+@wp.func
+def _sap_binary_search(values: wp.array[Any], value: Any, lower: int, upper: int) -> int:
+  """Overflow-safe binary search for the first element > value in sorted array."""
+  while lower < upper:
+    mid = lower + ((upper - lower) >> 1)
+    if values[mid] > value:
+      upper = mid
+    else:
+      lower = mid + 1
+  return upper
+
+
+@wp.func
+def _sap_upper_tri_index(n: int, i: int, j: int) -> int:
+  """Overflow-safe upper-triangular pair index (excluding diagonal)."""
+  n64 = wp.int64(n)
+  i64 = wp.int64(i)
+  j64 = wp.int64(j)
+  return wp.int32(((i64 * (wp.int64(2) * n64 - i64 - wp.int64(3))) >> wp.int64(1)) + j64 - wp.int64(1))
+
+
+def _sap_deterministic_spec(width: int) -> tuple[int, int, int]:
+  mode = int(wp.config.deterministic)
+  bound = max(1, (width + 8) // 10)
+  det_bound = bound if mode != int(wp.DeterministicMode.NOT_GUARANTEED) else 0
+  return mode, bound, det_bound
+
+
+def _check_sap_int32_bounds(nworld: int, width: int, deterministic_bound: int, ngeom: int = 0) -> None:
+  if ngeom > 0 and ngeom * (ngeom - 1) // 2 > _INT32_MAX:
+    raise ValueError(f"SAP physical pair table exceeds int32 range: ngeom={ngeom}")
+  if nworld <= 0 or width <= 0:
+    return
+  nsweep = 5 * width
+  if nworld * width > _INT32_MAX or nsweep > _INT32_MAX:
+    raise ValueError(f"SAP launch dimensions exceed int32 range: nworld={nworld}, width={width}")
+  if nworld * (width * (width - 1) // 2) > _INT32_MAX:
+    raise ValueError(f"SAP flattened scan count exceeds int32 range: nworld={nworld}, width={width}")
+  if deterministic_bound > 0 and nworld * nsweep * deterministic_bound > _INT32_MAX:
+    raise ValueError(
+      f"SAP deterministic record buffer exceeds int32 range: nworld={nworld}, width={width}, bound={deterministic_bound}"
+    )
+
+
 @cache_kernel
 def _sap_broadphase(
   opt_broadphase_filter: int,
@@ -429,8 +476,15 @@ def _sap_broadphase(
   ngeom_gap: int,
   enable_sleep: bool = False,
   incremental: bool = False,
+  deterministic_mode: int = 0,
+  deterministic_bound: int = 0,
 ):
-  @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
+  mode = wp.DeterministicMode(deterministic_mode)
+  module_options = {"deterministic": mode}
+  if deterministic_bound > 0 and mode != wp.DeterministicMode.NOT_GUARANTEED:
+    module_options["deterministic_max_records"] = deterministic_bound
+
+  @wp.kernel(module="unique", enable_backward=False, grid_stride=False, module_options=module_options)
   def kernel(
     # Model:
     ngeom: int,
@@ -459,22 +513,34 @@ def _sap_broadphase(
     collision_pairid_out: wp.array[wp.vec2i],
     collision_worldid_out: wp.array[int],
   ):
-    worldgeomid = wp.tid()
+    worldid, localid = wp.tid()
 
-    nworldgeom = nworld_in * ngeom
-    nworkpackages = cumulative_sum_in[nworldgeom - 1]
+    base = worldid * ngeom
+    world_start = 0
+    if base > 0:
+      world_start = cumulative_sum_in[base - 1]
+    world_end = cumulative_sum_in[base + ngeom - 1]
+    world_count = world_end - world_start
+    if localid >= world_count:
+      return
+    offset = localid
 
-    while worldgeomid < nworkpackages:
+    while offset < world_count:
+      worldgeomid = world_start + offset
+      if world_count - offset <= nsweep_in:
+        offset = world_count
+      else:
+        offset += nsweep_in
+
       # binary search to find current and next geom pair indices
-      i = sap_binary_search(cumulative_sum_in, worldgeomid, 0, nworldgeom)
-      j = i + worldgeomid + 1
-
+      i = _sap_binary_search(cumulative_sum_in, worldgeomid, base, base + ngeom)
+      prev_sum = 0
       if i > 0:
-        j -= cumulative_sum_in[i - 1]
+        prev_sum = cumulative_sum_in[i - 1]
+      j = i + (worldgeomid - prev_sum) + 1
 
-      worldid = i // ngeom
-      i = i % ngeom
-      j = j % ngeom
+      i -= base
+      j -= base
 
       # get geom indices and swap if necessary
       geom1 = sort_index_in[worldid, i]
@@ -482,11 +548,9 @@ def _sap_broadphase(
 
       # find linear index of (geom1, geom2) in upper triangular nxn_pairid
       if geom2 < geom1:
-        idx = upper_tri_index(ngeom, geom2, geom1)
+        idx = _sap_upper_tri_index(ngeom, geom2, geom1)
       else:
-        idx = upper_tri_index(ngeom, geom1, geom2)
-
-      worldgeomid += nsweep_in
+        idx = _sap_upper_tri_index(ngeom, geom1, geom2)
       pairid = nxn_pairid[idx]
       if pairid[0] < -1 and pairid[1] < 0:
         continue
@@ -644,20 +708,25 @@ def sap_broadphase(
   # scan is used for load balancing among the threads
   wp.utils.array_scan(range_.reshape(-1), cumulative_sum.reshape(-1), True)
 
-  # estimate number of overlap checks
-  # assumes each geom has 5 other geoms (batched over all worlds)
-  nsweep = 5 * nworldgeom
+  # Sweep each world independently so its emitted pair order does not depend
+  # on d.nworld or neighbor worlds, and specialize per-thread deterministic records.
+  det_mode, _bound, det_bound = _sap_deterministic_spec(m.ngeom)
+  _check_sap_int32_bounds(d.nworld, m.ngeom, det_bound, ngeom=m.ngeom)
+  nsweep = 5 * m.ngeom
+  kernel = _sap_broadphase(
+    m.opt.broadphase_filter,
+    m.geom_aabb.shape[0],
+    m.geom_rbound.shape[0],
+    m.geom_margin.shape[0],
+    m.geom_gap.shape[0],
+    enable_sleep,
+    incremental,
+    det_mode,
+    det_bound,
+  )
   wp.launch(
-    kernel=_sap_broadphase(
-      m.opt.broadphase_filter,
-      m.geom_aabb.shape[0],
-      m.geom_rbound.shape[0],
-      m.geom_margin.shape[0],
-      m.geom_gap.shape[0],
-      enable_sleep,
-      incremental,
-    ),
-    dim=nsweep,
+    kernel=kernel,
+    dim=(d.nworld, nsweep),
     inputs=[
       m.ngeom,
       m.geom_type,

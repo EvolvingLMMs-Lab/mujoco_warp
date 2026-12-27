@@ -152,9 +152,22 @@ def _efc_row(
   id_out[worldid, efcid] = id
 
 
+def _det_module_options(deterministic_mode: int, max_records: int) -> dict:
+  mode = wp.DeterministicMode(deterministic_mode)
+  options = {"deterministic": mode}
+  if max_records > 0 and mode != wp.DeterministicMode.NOT_GUARANTEED:
+    options["deterministic_max_records"] = max_records
+  return options
+
+
 @cache_kernel
-def _equality_connect(is_sparse: bool, newton: bool):
-  @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
+def _equality_connect(is_sparse: bool, newton: bool, deterministic_mode: int = 0):
+  @wp.kernel(
+    module="unique",
+    enable_backward=False,
+    grid_stride=False,
+    module_options=_det_module_options(deterministic_mode, 4),
+  )
   def kernel(
     # Model:
     nv: int,
@@ -497,8 +510,13 @@ def _equality_connect(is_sparse: bool, newton: bool):
 
 
 @cache_kernel
-def _equality_joint(is_sparse: bool, newton: bool):
-  @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
+def _equality_joint(is_sparse: bool, newton: bool, deterministic_mode: int = 0):
+  @wp.kernel(
+    module="unique",
+    enable_backward=False,
+    grid_stride=False,
+    module_options=_det_module_options(deterministic_mode, 4),
+  )
   def kernel(
     # Model:
     nv: int,
@@ -963,8 +981,13 @@ def _equality_flex(is_sparse: bool, newton: bool):
 
 
 @cache_kernel
-def _equality_weld(is_sparse: bool, newton: bool):
-  @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
+def _equality_weld(is_sparse: bool, newton: bool, deterministic_mode: int = 0):
+  @wp.kernel(
+    module="unique",
+    enable_backward=False,
+    grid_stride=False,
+    module_options=_det_module_options(deterministic_mode, 4),
+  )
   def kernel(
     # Model:
     nv: int,
@@ -1763,8 +1786,13 @@ def _equality_flexstrain(is_sparse: bool, newton: bool):
 
 
 @cache_kernel
-def _friction_dof(is_sparse: bool, newton: bool):
-  @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
+def _friction_dof(is_sparse: bool, newton: bool, deterministic_mode: int = 0):
+  @wp.kernel(
+    module="unique",
+    enable_backward=False,
+    grid_stride=False,
+    module_options=_det_module_options(deterministic_mode, 4),
+  )
   def kernel(
     # Model:
     nv: int,
@@ -1988,8 +2016,13 @@ def _friction_tendon(is_sparse: bool, newton: bool):
 
 
 @cache_kernel
-def _limit_slide_hinge(is_sparse: bool, newton: bool):
-  @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
+def _limit_slide_hinge(is_sparse: bool, newton: bool, deterministic_mode: int = 0):
+  @wp.kernel(
+    module="unique",
+    enable_backward=False,
+    grid_stride=False,
+    module_options=_det_module_options(deterministic_mode, 4),
+  )
   def kernel(
     # Model:
     nv: int,
@@ -2104,8 +2137,13 @@ def _limit_slide_hinge(is_sparse: bool, newton: bool):
 
 
 @cache_kernel
-def _limit_ball(is_sparse: bool, newton: bool):
-  @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
+def _limit_ball(is_sparse: bool, newton: bool, deterministic_mode: int = 0):
+  @wp.kernel(
+    module="unique",
+    enable_backward=False,
+    grid_stride=False,
+    module_options=_det_module_options(deterministic_mode, 4),
+  )
   def kernel(
     # Model:
     nv: int,
@@ -2639,11 +2677,16 @@ def _get_contact_bodies_and_weights(
 
 
 @cache_kernel
-def _efc_contact_init(cone_type: types.ConeType, is_sparse: bool, newton: bool):
+def _efc_contact_init(cone_type: types.ConeType, is_sparse: bool, newton: bool, deterministic_mode: int = 0):
   IS_ELLIPTIC = cone_type == types.ConeType.ELLIPTIC
   IS_SPARSE = is_sparse
 
-  @wp.kernel(module="unique", enable_backward=False, grid_stride=True)
+  @wp.kernel(
+    module="unique",
+    enable_backward=False,
+    grid_stride=True,
+    module_options=_det_module_options(deterministic_mode, 4),
+  )
   def kernel(
     # Model:
     body_weldid: wp.array[int],
@@ -4767,8 +4810,13 @@ def _geom_surface_velocity(
 
 
 @cache_kernel
-def _add_surface_vel(is_pyramidal: bool):
-  @wp.kernel(module="unique", enable_backward=False)
+def _add_surface_vel(is_pyramidal: bool, deterministic_mode: int = 0):
+  # Surface velocity updates at most 2*(condim-1)<=10 pyramidal or <=6 elliptic rows per contact.
+  @wp.kernel(
+    module="unique",
+    enable_backward=False,
+    module_options=_det_module_options(deterministic_mode, 10 if is_pyramidal else 6),
+  )
   def kernel(
     # Model:
     geom_surfacevel: wp.array2d[vec6],
@@ -4878,10 +4926,12 @@ def make_constraint(m: types.Model, d: types.Data):
     inputs=[d.ne, d.nf, d.nl, d.nefc, d.efc.jtdaj_nblock, efc_nnz],
   )
 
+  det_mode = int(wp.config.deterministic)
+
   if not (m.opt.disableflags & types.DisableBit.CONSTRAINT):
     if not (m.opt.disableflags & types.DisableBit.EQUALITY):
       wp.launch(
-        _equality_connect(m.is_sparse, newton),
+        _equality_connect(m.is_sparse, newton, det_mode),
         dim=(d.nworld, m.eq_connect_adr.size),
         inputs=[
           m.nv,
@@ -4943,7 +4993,7 @@ def make_constraint(m: types.Model, d: types.Data):
         ],
       )
       wp.launch(
-        _equality_weld(m.is_sparse, newton),
+        _equality_weld(m.is_sparse, newton, det_mode),
         dim=(d.nworld, m.eq_wld_adr.size),
         inputs=[
           m.nv,
@@ -5007,7 +5057,7 @@ def make_constraint(m: types.Model, d: types.Data):
         ],
       )
       wp.launch(
-        _equality_joint(m.is_sparse, newton),
+        _equality_joint(m.is_sparse, newton, det_mode),
         dim=(d.nworld, m.eq_jnt_adr.size),
         inputs=[
           m.nv,
@@ -5214,7 +5264,7 @@ def make_constraint(m: types.Model, d: types.Data):
 
     if not (m.opt.disableflags & types.DisableBit.FRICTIONLOSS):
       wp.launch(
-        _friction_dof(m.is_sparse, newton),
+        _friction_dof(m.is_sparse, newton, det_mode),
         dim=(d.nworld, m.nv),
         inputs=[
           m.nv,
@@ -5294,7 +5344,7 @@ def make_constraint(m: types.Model, d: types.Data):
     # limit
     if not (m.opt.disableflags & types.DisableBit.LIMIT):
       wp.launch(
-        _limit_ball(m.is_sparse, newton),
+        _limit_ball(m.is_sparse, newton, det_mode),
         dim=(d.nworld, m.jnt_limited_ball_adr.size),
         inputs=[
           m.nv,
@@ -5336,7 +5386,7 @@ def make_constraint(m: types.Model, d: types.Data):
       )
 
       wp.launch(
-        _limit_slide_hinge(m.is_sparse, newton),
+        _limit_slide_hinge(m.is_sparse, newton, det_mode),
         dim=(d.nworld, m.jnt_limited_slide_hinge_adr.size),
         inputs=[
           m.nv,
@@ -5494,7 +5544,7 @@ def make_constraint(m: types.Model, d: types.Data):
         )
       else:
         wp.launch(
-          _efc_contact_init(m.opt.cone, m.is_sparse, newton),
+          _efc_contact_init(m.opt.cone, m.is_sparse, newton, det_mode),
           dim=d.naconmax,
           inputs=[
             m.body_weldid,
@@ -5695,7 +5745,7 @@ def make_constraint(m: types.Model, d: types.Data):
 
       if m.flg_surfacevel:
         wp.launch(
-          _add_surface_vel(m.opt.cone == types.ConeType.PYRAMIDAL),
+          _add_surface_vel(m.opt.cone == types.ConeType.PYRAMIDAL, det_mode),
           dim=d.naconmax,
           inputs=[
             m.geom_surfacevel,

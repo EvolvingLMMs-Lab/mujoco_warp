@@ -284,6 +284,43 @@ def _filter_tri_geoms(
   return is_self | is_parent | is_excluded
 
 
+def _rigid_jacobian_support(mjm: mujoco.MjModel) -> int:
+  """Bound nonzeros per scalar constraint row before graph capture."""
+  if mjm.ntendon or mjm.nflex:
+    return mjm.nv
+  supported = (mujoco.mjtEq.mjEQ_CONNECT, mujoco.mjtEq.mjEQ_WELD, mujoco.mjtEq.mjEQ_JOINT)
+  if any(eqtype not in supported for eqtype in mjm.eq_type):
+    return mjm.nv
+  # Rigid contacts and connect/weld rows span at most two articulated
+  # chains. Joint equalities use at most two scalar DOF; friction/limits
+  # use at most one chain. The compact solver only removes DOFs.
+  max_chain = 0
+  for adr, count in zip(mjm.body_dofadr, mjm.body_dofnum):
+    dof = int(adr + count - 1)
+    depth = 0
+    while dof >= 0:
+      depth += 1
+      dof = mjm.dof_parentid[dof]
+    max_chain = max(max_chain, depth)
+  return min(mjm.nv, max(2, 2 * max_chain))
+
+
+def _max_dof_chain_depth(mjm: mujoco.MjModel) -> int:
+  """Maximum ancestor-chain depth written by any DOF thread in smooth._M."""
+  if mjm.nv == 0:
+    return 1
+  max_depth = 1
+  for dof in range(int(mjm.nv)):
+    depth = 0
+    cur = dof
+    while cur >= 0:
+      depth += 1
+      cur = int(mjm.dof_parentid[cur])
+    if depth > max_depth:
+      max_depth = depth
+  return max_depth
+
+
 def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) -> types.Model:
   """Creates a model on device.
 
@@ -452,6 +489,8 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
 
   # create model
   m = types.Model(**{f.name: getattr(mjm, f.name, None) for f in dataclasses.fields(types.Model)})
+  m._parity_jacobian_support = _rigid_jacobian_support(mjm)
+  m._max_dof_chain_depth = _max_dof_chain_depth(mjm)
 
   m.opt = opt
   m.stat = stat
@@ -606,6 +645,7 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
 
   # contact pairs
   def upper_tri_index(n, i, j):
+    n, i, j = int(n), int(i), int(j)
     i, j = (j, i) if j < i else (i, j)
     return (i * (2 * n - i - 3)) // 2 + j - 1
 
