@@ -715,6 +715,7 @@ def ccd_hfield_kernel_builder(
 
 _CCD_OVERSUBSCRIBE_WAVES = 2
 _CCD_MIN_BLOCKS = 8
+SIMULATOR_MULTICCD_WRITER = "solo"
 
 
 @cache_kernel
@@ -855,6 +856,13 @@ def ccd_kernel_builder(
     witness2 = mat43()
     witness1[0] = w1
     witness2[0] = w2
+    dists = wp.vec4()
+    dists[0] = dist
+    normal = w1 - w2
+    if multiccd_idx >= 0:
+      # EPA stores its direction in Minkowski space. World-space witnesses
+      # can round to the same point on a shallow contact.
+      normal = epa_pr_in[ccdid, multiccd_idx]
 
     if wp.static(
       (use_multiccd or (geomtype1 == GeomType.BOX and geomtype2 == GeomType.BOX))
@@ -872,7 +880,7 @@ def ccd_kernel_builder(
           multiccd_idx = -1
 
       if multiccd_idx > -1:
-        ncollision, witness1, witness2 = multicontact(
+        ncollision, witness1, witness2, dists, normal = multicontact(
           multiccd_polygon_in[ccdid],
           multiccd_clipped_in[ccdid],
           multiccd_pnormal_in[ccdid],
@@ -889,11 +897,19 @@ def ccd_kernel_builder(
           epa_face_in[ccdid, multiccd_idx],
           w1,
           w2,
+          dist,
           geom1,
           geom2,
           geomtype1,
           geomtype2,
         )
+        if ncollision < 1:
+          # Clipping removed every corner. Keep the original EPA contact.
+          ncollision = 1
+          witness1[0] = w1
+          witness2[0] = w2
+          dists[0] = dist
+          normal = epa_pr_in[ccdid, multiccd_idx]
 
     condim, friction, solref, solreffriction, solimp = contact_material_params(
       geom_condim,
@@ -912,7 +928,7 @@ def ccd_kernel_builder(
       worldid,
     )
 
-    frame = make_frame(witness1[0] - witness2[0])
+    frame = make_frame(normal)
     if is_collision_sensor:
       frame *= -1.0
       geoms = wp.vec2i(geoms[1], geoms[0])
@@ -921,7 +937,7 @@ def ccd_kernel_builder(
       write_contact(
         naconmax_in,
         i,
-        dist,
+        dists[i],
         0.5 * (witness1[i] + witness2[i]),
         frame,
         margin,
