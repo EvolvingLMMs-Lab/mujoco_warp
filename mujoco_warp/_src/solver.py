@@ -2508,6 +2508,16 @@ def _update_gradient_JTDAJ_dense_tiled(nv_pad: int, tile_size: int, njmax: int, 
 
 
 @wp.func
+def _elliptic_normal_over_t_cubed(n: float, t: float) -> float:
+  ttt = t * t * t
+  if ttt >= types.MJ_MINVAL:
+    return math.safe_div(n, ttt)
+  # t is already floored. Clamping its cube weakens the radial term relative
+  # to the normal-tangent cross term and can make the cone Hessian indefinite.
+  return ((n / t) / t) / t
+
+
+@wp.func
 def _elliptic_hessian_entry_from_projections(
   # In:
   dm: float,
@@ -2614,12 +2624,11 @@ def _update_gradient_JTCJ_dense(
         tangent_dot += z1 * z2
 
     t = wp.max(wp.sqrt(tt), types.MJ_MINVAL)
-    ttt = wp.max(t * t * t, types.MJ_MINVAL)
     mu_tinv = math.safe_div(mu, t)
     h = _elliptic_hessian_entry_from_projections(
       dm,
       mu_tinv,
-      mu * math.safe_div(n, ttt),
+      mu * _elliptic_normal_over_t_cubed(n, t),
       mu2 - n * mu_tinv,
       z01,
       z02,
@@ -2910,9 +2919,8 @@ def _JTDACJ_sparse(
           tt += u * u
 
       t = wp.max(wp.sqrt(tt), types.MJ_MINVAL)
-      ttt = wp.max(t * t * t, types.MJ_MINVAL)
       mu_over_t = math.safe_div(mu, t)
-      mu_n_over_ttt = mu * math.safe_div(n, ttt)
+      mu_n_over_ttt = mu * _elliptic_normal_over_t_cubed(n, t)
       tangent_diag = mu2 - n * mu_over_t
 
       # Layout: tangent u[1:6], scales[6:12], dm, mu/t, mu*n/t^3, tangent diagonal.
