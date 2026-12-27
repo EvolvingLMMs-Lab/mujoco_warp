@@ -832,22 +832,6 @@ def _compute_efc_eval_pt_3alphas_elliptic(
 # =============================================================================
 
 
-def _det_module_options(deterministic_mode: int, max_records: int) -> dict:
-  mode = wp.DeterministicMode(deterministic_mode)
-  options = {"deterministic": mode}
-  if max_records > 0 and mode != wp.DeterministicMode.NOT_GUARANTEED:
-    options["deterministic_max_records"] = max_records
-  return options
-
-
-def _hessian_record_bound(row_capacity: int, width: int, groups: int, lanes: int) -> int:
-  # Each group gets at most ceil(row_capacity / groups) sparse rows.
-  # Each lane processes ceil(triangular(width) / lanes) entries per row,
-  # with at most one atomic scatter for each upper-triangular entry.
-  entries = width * (width + 1) // 2
-  return ((row_capacity + groups - 1) // groups) * ((entries + lanes - 1) // lanes)
-
-
 @cache_kernel
 def _linesearch_iterative_kernel(
   ls_iterations: int,
@@ -856,8 +840,6 @@ def _linesearch_iterative_kernel(
   is_sparse: bool,
   incremental: bool,
   warn_overflow: bool,
-  deterministic_mode: int = 0,
-  deterministic_max_records: int = 0,
 ):
   """Factory for iterative linesearch kernel.
 
@@ -890,12 +872,7 @@ def _linesearch_iterative_kernel(
     _compute_efc_eval_pt_alpha_zero = _compute_efc_eval_pt_alpha_zero_pyramidal
     _compute_efc_eval_pt_3alphas = _compute_efc_eval_pt_3alphas_pyramidal
 
-  @wp.kernel(
-    module="unique",
-    enable_backward=False,
-    grid_stride=True,
-    module_options=_det_module_options(deterministic_mode, deterministic_max_records),
-  )
+  @wp.kernel(module="unique", enable_backward=False, grid_stride=True)
   def kernel(
     # Model:
     nv: int,
@@ -1379,15 +1356,6 @@ def _linesearch_iterative(m: types.Model, d: types.Data, ctx: SolverContext, fus
     ctx: SolverContext.
     fuse_jv: Whether jv is computed in-kernel (True) or pre-computed (False).
   """
-  # Each tiled thread updates at most ceil(nv / block_dim) DOFs and
-  # ceil(njmax / block_dim) constraint residuals in-place.
-  det_mode = int(wp.config.deterministic)
-  ls_block = max(1, m.block_dim.linesearch_iterative)
-  ls_bound = (
-    max(1, (max(m.nv, d.njmax) + ls_block - 1) // ls_block)
-    if det_mode != int(wp.DeterministicMode.NOT_GUARANTEED)
-    else 0
-  )
   wp.launch_tiled(
     _linesearch_iterative_kernel(
       m.opt.ls_iterations,
@@ -1396,8 +1364,6 @@ def _linesearch_iterative(m: types.Model, d: types.Data, ctx: SolverContext, fus
       m.is_sparse,
       _use_incremental(m),
       bool(m.opt.warn_overflow),
-      det_mode,
-      ls_bound,
     ),
     dim=d.nworld,
     inputs=[
@@ -1730,17 +1696,10 @@ def _solve_init_search_cg_tiled(
 
 
 @cache_kernel
-def _update_constraint_efc(track_changes: bool, deterministic_mode: int = 0):
+def _update_constraint_efc(track_changes: bool):
   TRACK_CHANGES = track_changes
 
-  # A row can increment the state counter for an exhausted line search
-  # and a state change, and append to the quadratic-change counter once.
-  @wp.kernel(
-    module="unique",
-    enable_backward=False,
-    grid_stride=False,
-    module_options=_det_module_options(deterministic_mode, 2),
-  )
+  @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def kernel(
     # Model:
     opt_impratio_invsqrt: wp.array[float],
@@ -1884,17 +1843,10 @@ def _zero_qfrc_constraint_sparse(
 
 
 @cache_kernel
-def _update_constraint_init_qfrc_constraint_sparse(
-  compact: bool, deterministic_mode: int = 0, deterministic_max_records: int = 0
-):
+def _update_constraint_init_qfrc_constraint_sparse(compact: bool):
   COMPACT = compact
 
-  @wp.kernel(
-    module="unique",
-    enable_backward=False,
-    grid_stride=True,
-    module_options=_det_module_options(deterministic_mode, deterministic_max_records),
-  )
+  @wp.kernel(module="unique", enable_backward=False, grid_stride=True)
   def kernel(
     # Data in:
     nefc_in: wp.array[int],
@@ -2043,17 +1995,10 @@ def _update_gradient_h_incremental(
 
 
 @cache_kernel
-def _update_gradient_h_incremental_sparse(
-  compact: bool, deterministic_mode: int = 0, deterministic_max_records: int = 0
-):
+def _update_gradient_h_incremental_sparse(compact: bool):
   COMPACT = compact
 
-  @wp.kernel(
-    module="unique",
-    enable_backward=False,
-    grid_stride=False,
-    module_options=_det_module_options(deterministic_mode, deterministic_max_records),
-  )
+  @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def kernel(
     # Data in:
     efc_J_rownnz_in: wp.array2d[int],
@@ -2111,10 +2056,6 @@ def _update_gradient_h_incremental_sparse(
   return kernel
 
 
-def _parity_jacobian_support(m):
-  return getattr(m, "_parity_jacobian_support", m.nv)
-
-
 def _update_constraint(
   m: types.Model,
   d: types.Data,
@@ -2141,9 +2082,8 @@ def _update_constraint(
     ctx.done,
   ]
 
-  det_mode = int(wp.config.deterministic)
   wp.launch(
-    _update_constraint_efc(track_changes, det_mode),
+    _update_constraint_efc(track_changes),
     dim=(d.nworld, d.njmax),
     inputs=efc_inputs,
     outputs=[d.efc.force, d.efc.state, ctx.quad_changed_ids, ctx.quad_changed_count, ctx.state_changed_count],
@@ -2161,10 +2101,8 @@ def _update_constraint(
       inputs=[changed, ctx.done],
       outputs=[d.qfrc_constraint],
     )
-    qfrc_bound = _parity_jacobian_support(m) if det_mode != int(wp.DeterministicMode.NOT_GUARANTEED) else 0
     wp.launch(
-      # A sparse Jacobian row has at most one entry per DOF.
-      _update_constraint_init_qfrc_constraint_sparse(sc, det_mode, qfrc_bound),
+      _update_constraint_init_qfrc_constraint_sparse(sc),
       dim=(d.nworld, d.njmax),
       inputs=[d.nefc, dj.efc.J_rownnz, dj.efc.J_rowadr, dj.efc.J_colind, dj.efc.J, d.efc.force, dj.dof_cdof, changed, ctx.done],
       outputs=[d.qfrc_constraint],
@@ -2228,15 +2166,10 @@ def _update_gradient_zero_grad_dot(stable_fast: bool):
 
 
 @cache_kernel
-def _update_gradient_grad(stable_fast: bool, deterministic_mode: int = 0):
+def _update_gradient_grad(stable_fast: bool):
   STABLE_FAST = stable_fast
 
-  @wp.kernel(
-    module="unique",
-    enable_backward=False,
-    grid_stride=False,
-    module_options=_det_module_options(deterministic_mode, 1),
-  )
+  @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def kernel(
     # Data in:
     qfrc_smooth_in: wp.array2d[float],
@@ -2508,16 +2441,6 @@ def _update_gradient_JTDAJ_dense_tiled(nv_pad: int, tile_size: int, njmax: int, 
 
 
 @wp.func
-def _elliptic_normal_over_t_cubed(n: float, t: float) -> float:
-  ttt = t * t * t
-  if ttt >= types.MJ_MINVAL:
-    return math.safe_div(n, ttt)
-  # t is already floored. Clamping its cube weakens the radial term relative
-  # to the normal-tangent cross term and can make the cone Hessian indefinite.
-  return ((n / t) / t) / t
-
-
-@wp.func
 def _elliptic_hessian_entry_from_projections(
   # In:
   dm: float,
@@ -2624,11 +2547,12 @@ def _update_gradient_JTCJ_dense(
         tangent_dot += z1 * z2
 
     t = wp.max(wp.sqrt(tt), types.MJ_MINVAL)
+    ttt = wp.max(t * t * t, types.MJ_MINVAL)
     mu_tinv = math.safe_div(mu, t)
     h = _elliptic_hessian_entry_from_projections(
       dm,
       mu_tinv,
-      mu * _elliptic_normal_over_t_cubed(n, t),
+      mu * math.safe_div(n, ttt),
       mu2 - n * mu_tinv,
       z01,
       z02,
@@ -2874,13 +2798,7 @@ _JTDAJ_OVERSUBSCRIBE_WAVES = 6
 
 
 @cache_kernel
-def _JTDACJ_sparse(
-  compact: bool,
-  cone_type: types.ConeType,
-  max_condim: int,
-  deterministic_mode: int = 0,
-  deterministic_max_records: int = 0,
-):
+def _JTDACJ_sparse(compact: bool, cone_type: types.ConeType, max_condim: int):
   COMPACT = compact
   ELLIPTIC = cone_type == types.ConeType.ELLIPTIC
   MAX_CONDIM = max_condim
@@ -2919,8 +2837,9 @@ def _JTDACJ_sparse(
           tt += u * u
 
       t = wp.max(wp.sqrt(tt), types.MJ_MINVAL)
+      ttt = wp.max(t * t * t, types.MJ_MINVAL)
       mu_over_t = math.safe_div(mu, t)
-      mu_n_over_ttt = mu * _elliptic_normal_over_t_cubed(n, t)
+      mu_n_over_ttt = mu * math.safe_div(n, ttt)
       tangent_diag = mu2 - n * mu_over_t
 
       # Layout: tangent u[1:6], scales[6:12], dm, mu/t, mu*n/t^3, tangent diagonal.
@@ -3025,12 +2944,7 @@ def _JTDACJ_sparse(
       return hessian_entry4(efc_J_in, terms, rowadr, worldid, pos1, pos2)
     return hessian_entry6(efc_J_in, terms, rowadr, worldid, pos1, pos2)
 
-  @wp.kernel(
-    module="unique",
-    enable_backward=False,
-    grid_stride=True,
-    module_options=_det_module_options(deterministic_mode, deterministic_max_records),
-  )
+  @wp.kernel(module="unique", enable_backward=False, grid_stride=True)
   def kernel(
     # Model:
     opt_impratio_invsqrt: wp.array[float],
@@ -3162,8 +3076,7 @@ def _update_gradient(m: types.Model, d: types.Data, ctx: SolverContext, compact:
       outputs=[ctx.grad_dot, ctx.newton_decrement, ctx.grad_scale, ctx.search_unchanged],
     )
     wp.launch(
-      # Each (world, dof) thread adds grad^2 to ctx_grad_dot_out once.
-      _update_gradient_grad(False, int(wp.config.deterministic)),
+      _update_gradient_grad(False),
       dim=(d.nworld, m.nv),
       inputs=[d.qfrc_smooth, d.qfrc_constraint, d.efc.Ma, d.nefc, ctx.done],
       outputs=[ctx.grad, ctx.grad_dot],
@@ -3188,21 +3101,7 @@ def _update_gradient(m: types.Model, d: types.Data, ctx: SolverContext, compact:
       max_condim = 3
       if m.opt.cone == types.ConeType.ELLIPTIC and m.nmaxcondim > 3:
         max_condim = int(m.nmaxcondim)
-      elliptic = m.opt.cone == types.ConeType.ELLIPTIC
-      threads_per_group = 1 if elliptic and wp.get_device().is_cpu else _JTDAJ_THREADS_PER_GROUP
-      block_dim = threads_per_group if elliptic else mj.block_dim.update_gradient_JTDAJ_sparse
-      det_mode = int(wp.config.deterministic)
-      jtdaj_bound = (
-        _hessian_record_bound(
-          dj.efc.jtdaj_adr.shape[1],
-          _parity_jacobian_support(m),
-          groups_per_world,
-          threads_per_group,
-        )
-        if det_mode != int(wp.DeterministicMode.NOT_GUARANTEED)
-        else 0
-      )
-      jtdaj_kernel = _JTDACJ_sparse(sc, m.opt.cone, max_condim, det_mode, jtdaj_bound)
+      jtdaj_kernel = _JTDACJ_sparse(sc, m.opt.cone, max_condim)
       jtdaj_inputs = [
         m.opt.impratio_invsqrt,
         d.contact.friction,
@@ -3222,6 +3121,9 @@ def _update_gradient(m: types.Model, d: types.Data, ctx: SolverContext, compact:
         ctx.done,
         groups_per_world,
       ]
+      elliptic = m.opt.cone == types.ConeType.ELLIPTIC
+      threads_per_group = 1 if elliptic and wp.get_device().is_cpu else _JTDAJ_THREADS_PER_GROUP
+      block_dim = threads_per_group if elliptic else mj.block_dim.update_gradient_JTDAJ_sparse
       wp.launch(
         jtdaj_kernel,
         dim=(d.nworld, groups_per_world, threads_per_group),
@@ -3332,8 +3234,7 @@ def _update_gradient_incremental(m: types.Model, d: types.Data, ctx: SolverConte
   )
 
   wp.launch(
-    # Each (world, dof) thread adds grad^2 to ctx_grad_dot_out once.
-    _update_gradient_grad(stable_fast, int(wp.config.deterministic)),
+    _update_gradient_grad(stable_fast),
     dim=(d.nworld, m.nv),
     inputs=[d.qfrc_smooth, d.qfrc_constraint, d.efc.Ma, changed, ctx.done],
     outputs=[ctx.grad, ctx.grad_dot],
@@ -3344,19 +3245,8 @@ def _update_gradient_incremental(m: types.Model, d: types.Data, ctx: SolverConte
   if m.is_sparse or sc:
     dj = ctx.compact_d_full if sc else d
     slots = _jtdaj_groups_per_world(d.nworld, ctx.quad_changed_ids.shape[1])
-    det_mode = int(wp.config.deterministic)
-    inc_bound = (
-      _hessian_record_bound(
-        ctx.quad_changed_ids.shape[1],
-        _parity_jacobian_support(m),
-        slots,
-        _JTDAJ_THREADS_PER_GROUP,
-      )
-      if det_mode != int(wp.DeterministicMode.NOT_GUARANTEED)
-      else 0
-    )
     wp.launch(
-      _update_gradient_h_incremental_sparse(sc, det_mode, inc_bound),
+      _update_gradient_h_incremental_sparse(sc),
       dim=(d.nworld, slots, _JTDAJ_THREADS_PER_GROUP),
       inputs=[
         dj.efc.J_rownnz,

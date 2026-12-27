@@ -284,43 +284,6 @@ def _filter_tri_geoms(
   return is_self | is_parent | is_excluded
 
 
-def _rigid_jacobian_support(mjm: mujoco.MjModel) -> int:
-  """Bound nonzeros per scalar constraint row before graph capture."""
-  if mjm.ntendon or mjm.nflex:
-    return mjm.nv
-  supported = (mujoco.mjtEq.mjEQ_CONNECT, mujoco.mjtEq.mjEQ_WELD, mujoco.mjtEq.mjEQ_JOINT)
-  if any(eqtype not in supported for eqtype in mjm.eq_type):
-    return mjm.nv
-  # Rigid contacts and connect/weld rows span at most two articulated
-  # chains. Joint equalities use at most two scalar DOF; friction/limits
-  # use at most one chain. The compact solver only removes DOFs.
-  max_chain = 0
-  for adr, count in zip(mjm.body_dofadr, mjm.body_dofnum):
-    dof = int(adr + count - 1)
-    depth = 0
-    while dof >= 0:
-      depth += 1
-      dof = mjm.dof_parentid[dof]
-    max_chain = max(max_chain, depth)
-  return min(mjm.nv, max(2, 2 * max_chain))
-
-
-def _max_dof_chain_depth(mjm: mujoco.MjModel) -> int:
-  """Maximum ancestor-chain depth written by any DOF thread in smooth._M."""
-  if mjm.nv == 0:
-    return 1
-  max_depth = 1
-  for dof in range(int(mjm.nv)):
-    depth = 0
-    cur = dof
-    while cur >= 0:
-      depth += 1
-      cur = int(mjm.dof_parentid[cur])
-    if depth > max_depth:
-      max_depth = depth
-  return max_depth
-
-
 def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) -> types.Model:
   """Creates a model on device.
 
@@ -489,8 +452,6 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
 
   # create model
   m = types.Model(**{f.name: getattr(mjm, f.name, None) for f in dataclasses.fields(types.Model)})
-  m._parity_jacobian_support = _rigid_jacobian_support(mjm)
-  m._max_dof_chain_depth = _max_dof_chain_depth(mjm)
 
   m.opt = opt
   m.stat = stat
@@ -713,18 +674,12 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
     i, j = (j, i) if j < i else (i, j)
     return (i * (2 * len(types.GeomType) - i - 1)) // 2 + j
 
-  # Count the same unordered type pairs in bounded chunks. A large
-  # pool can have millions of pairs, including the unused slot meshes.
-  ntypes = len(types.GeomType)
-  counts = np.zeros(ntypes * (ntypes + 1) // 2, dtype=np.int64)
-  for start in range(0, len(geom1), 262144):
-    sl = slice(start, start + 262144)
-    included = nxn_include[sl]
-    first = mjm.geom_type[geom1[sl][included]]
-    second = mjm.geom_type[geom2[sl][included]]
-    lo, hi = np.minimum(first, second), np.maximum(first, second)
-    counts += np.bincount(lo * (2 * ntypes - lo - 1) // 2 + hi, minlength=len(counts))
-  m.geom_pair_type_count = tuple(counts)
+  m.geom_pair_type_count = tuple(
+    np.bincount(
+      [geom_trid_index(mjm.geom_type[geom1[i]], mjm.geom_type[geom2[i]]) for i in np.arange(len(geom1)) if nxn_include[i]],
+      minlength=len(types.GeomType) * (len(types.GeomType) + 1) // 2,
+    )
+  )
 
   # check for unsupported margin + multicontact / box-box CCD combinations
   use_multiccd = (mjm.opt.disableflags & types.DisableBit.MULTICCD) == 0
@@ -777,20 +732,12 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
 
     geom_name = lambda g: mujoco.mj_id2name(mjm, mujoco.mjtObj.mjOBJ_GEOM, g) or str(g)
 
-    # Preserve the original order and the separate explicit-pair checks.
-    margin_mask = mjm.geom_margin != 0
-    if np.any(margin_mask):
-      for start in range(0, len(geom1), 262144):
-        sl = slice(start, start + 262144)
-        candidates = nxn_include[sl] & (nxn_pairid_contact[sl] == -1)
-        candidates &= margin_mask[geom1[sl]] | margin_mask[geom2[sl]]
-        for local in np.flatnonzero(candidates):
-          idx = start + local
-          g1, g2 = int(geom1[idx]), int(geom2[idx])
-          t1, t2 = int(mjm.geom_type[g1]), int(mjm.geom_type[g2])
-          if t1 in (BOX, MESH) and t2 in (BOX, MESH):
-            m1, m2 = float(mjm.geom_margin[g1]), float(mjm.geom_margin[g2])
-            _check_margin(f"geom pair ({geom_name(g1)}, {geom_name(g2)})", t1, t2, (m1, m2))
+    for idx in np.nonzero(nxn_include & (nxn_pairid_contact == -1))[0]:
+      g1, g2 = int(geom1[idx]), int(geom2[idx])
+      t1, t2 = int(mjm.geom_type[g1]), int(mjm.geom_type[g2])
+      m1, m2 = float(mjm.geom_margin[g1]), float(mjm.geom_margin[g2])
+      if (m1 or m2) and t1 in (BOX, MESH) and t2 in (BOX, MESH):
+        _check_margin(f"geom pair ({geom_name(g1)}, {geom_name(g2)})", t1, t2, (m1, m2))
 
     for pid in range(mjm.npair):
       g1, g2 = int(mjm.pair_geom1[pid]), int(mjm.pair_geom2[pid])

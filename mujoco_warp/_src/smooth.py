@@ -43,21 +43,6 @@ from mujoco_warp._src.warp_util import event_scope
 wp.set_module_options({"enable_backward": False})
 
 
-@cache_kernel
-def _bounded_smooth_kernel(kernel, det_mode: int, count: int):
-  mode = wp.DeterministicMode(det_mode)
-  opts = {"enable_backward": False, "deterministic": mode}
-  if mode != wp.DeterministicMode.NOT_GUARANTEED:
-    opts["deterministic_max_records"] = count
-  return wp.kernel(kernel.func, module="unique", enable_backward=False, module_options=opts)
-
-
-def _bound_smooth_records(kernel, count: int):
-  mode = wp.config.deterministic
-  bound = 0 if mode == wp.DeterministicMode.NOT_GUARANTEED else count
-  return _bounded_smooth_kernel(kernel, int(mode), bound)
-
-
 @wp.kernel
 def _kinematics_branch(
   # Model:
@@ -849,7 +834,7 @@ def com_pos(m: Model, d: Data):
   for i in reversed(range(len(m.body_tree))):
     body_tree = m.body_tree[i]
     wp.launch(
-      _bound_smooth_records(_subtree_com_acc, 1),
+      _subtree_com_acc,
       dim=(d.nworld, body_tree.size),
       inputs=[m.body_parentid, d.subtree_com, body_tree],
       outputs=[d.subtree_com],
@@ -1102,11 +1087,11 @@ def crb(m: Model, d: Data):
 
   for i in reversed(range(len(m.body_tree))):
     body_tree = m.body_tree[i]
-    wp.launch(_bound_smooth_records(_crb_accumulate, 1), dim=(d.nworld, body_tree.size), inputs=[m.body_parentid, d.crb, body_tree], outputs=[d.crb])
+    wp.launch(_crb_accumulate, dim=(d.nworld, body_tree.size), inputs=[m.body_parentid, d.crb, body_tree], outputs=[d.crb])
 
   d.M.zero_()
   wp.launch(
-    _bound_smooth_records(_M, getattr(m, "_max_dof_chain_depth", max(1, m.nv))),
+    _M,
     dim=(d.nworld, m.nv),
     inputs=[m.dof_bodyid, m.dof_parentid, m.dof_armature, m.M_rownnz, m.M_rowadr, d.cdof, d.crb],
     outputs=[d.M],
@@ -1492,7 +1477,7 @@ def _cfrc_backward(
 def _rne_cfrc_backward(m: Model, d: Data):
   for body_tree in reversed(m.body_tree):
     wp.launch(
-      _bound_smooth_records(_cfrc_backward, 1), dim=[d.nworld, body_tree.size], inputs=[m.body_parentid, d.cfrc_int, body_tree], outputs=[d.cfrc_int]
+      _cfrc_backward, dim=[d.nworld, body_tree.size], inputs=[m.body_parentid, d.cfrc_int, body_tree], outputs=[d.cfrc_int]
     )
 
 
@@ -2910,7 +2895,7 @@ def transmission(m: Model, d: Data):
   moment_nnz = wp.zeros((d.nworld,), dtype=int)
 
   wp.launch(
-    _bound_smooth_records(_transmission, 1),
+    _transmission,
     dim=(d.nworld, m.nu),
     inputs=[
       m.nv,

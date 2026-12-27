@@ -1298,14 +1298,8 @@ _PRIMITIVE_COLLISIONS = {
 
 
 @cache_kernel
-def _primitive_narrowphase(primitive_collisions_types, primitive_collisions_func, deterministic_mode: int = 0):
-  mode = wp.DeterministicMode(deterministic_mode)
-  module_options = {"deterministic": mode}
-  if mode != wp.DeterministicMode.NOT_GUARANTEED:
-    # One primitive pair per thread, with up to eight contacts (box-box).
-    module_options["deterministic_max_records"] = 8
-
-  @wp.kernel(module="unique", enable_backward=False, module_options=module_options)
+def _primitive_narrowphase(primitive_collisions_types, primitive_collisions_func):
+  @wp.kernel(module="unique", enable_backward=False)
   def primitive_narrowphase(
     # Model:
     geom_type: wp.array[int],
@@ -1492,7 +1486,7 @@ def primitive_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_ta
       _PRIMITIVE_COLLISION_FUNC.append(func)
 
   wp.launch(
-    _primitive_narrowphase(_PRIMITIVE_COLLISION_TYPES, _PRIMITIVE_COLLISION_FUNC, int(wp.config.deterministic)),
+    _primitive_narrowphase(_PRIMITIVE_COLLISION_TYPES, _PRIMITIVE_COLLISION_FUNC),
     dim=d.naconmax,
     inputs=[
       m.geom_type,

@@ -63,8 +63,6 @@ class VolumeData:
 
 @wp.struct
 class MeshData:
-  center: wp.vec3
-  half: wp.vec3
   nmeshface: int
   surface: wp.uint64
   mesh_vertadr: wp.array[int]
@@ -455,18 +453,18 @@ SIMPOOL_SDF_MESH_DISTANCE = 1
 @wp.func
 def _edge_point(p: wp.vec3, a: wp.vec3, b: wp.vec3) -> wp.vec3:
   e = b - a
-  return a + e * wp.clamp(wp.dot(p - a, e) / wp.max(wp.length_sq(e), 1.e-30), 0.0, 1.0)
+  return a + e * wp.clamp(wp.dot(p - a, e) / wp.max(wp.length_sq(e), 1.0e-30), 0.0, 1.0)
 
 
 @wp.func
 def _mesh_distance(mesh: MeshData, p: wp.vec3) -> Tuple[float, wp.vec3]:
   # gradient_step has already transformed the query to the mesh frame.
   if mesh.surface != wp.uint64(0):
-    hit = wp.mesh_query_point_sign_normal(mesh.surface, p, 1.e10)
+    hit = wp.mesh_query_point_sign_normal(mesh.surface, p, 1.0e10)
     if hit.result:
       q = wp.mesh_eval_position(mesh.surface, hit.face, hit.u, hit.v)
       length = wp.length(p - q)
-      if length > 1.e-9:
+      if length > 1.0e-9:
         return hit.sign * length, (p - q) * (hit.sign / length)
       return 0.0, wp.mesh_eval_face_normal(mesh.surface, hit.face)
 
@@ -477,7 +475,7 @@ def _mesh_distance(mesh: MeshData, p: wp.vec3) -> Tuple[float, wp.vec3]:
   end = mesh.nmeshface
   if mesh.data_id + 1 < mesh.mesh_faceadr.shape[0]:
     end = mesh.mesh_faceadr[mesh.data_id + 1]
-  best = float(1.e30)
+  best = float(1.0e30)
   delta = wp.vec3()
   normal = wp.vec3()
   inside = bool(True)
@@ -487,7 +485,7 @@ def _mesh_distance(mesh: MeshData, p: wp.vec3) -> Tuple[float, wp.vec3]:
     b = mesh.mesh_vert[vs + idx[1]]
     c = mesh.mesh_vert[vs + idx[2]]
     tri = wp.cross(b - a, c - a)
-    if wp.length_sq(tri) < 1.e-30:
+    if wp.length_sq(tri) < 1.0e-30:
       continue
     n = wp.normalize(tri)
     h = wp.dot(n, p - a)
@@ -496,9 +494,11 @@ def _mesh_distance(mesh: MeshData, p: wp.vec3) -> Tuple[float, wp.vec3]:
     if h * h >= best:
       continue
     diff = n * h
-    if (wp.dot(wp.cross(b - a, p - a), n) < 0.0 or
-        wp.dot(wp.cross(c - b, p - b), n) < 0.0 or
-        wp.dot(wp.cross(a - c, p - c), n) < 0.0):
+    if (
+      wp.dot(wp.cross(b - a, p - a), n) < 0.0
+      or wp.dot(wp.cross(c - b, p - b), n) < 0.0
+      or wp.dot(wp.cross(a - c, p - c), n) < 0.0
+    ):
       diff = p - _edge_point(p, a, b)
       bc = p - _edge_point(p, b, c)
       ca = p - _edge_point(p, c, a)
@@ -510,7 +510,7 @@ def _mesh_distance(mesh: MeshData, p: wp.vec3) -> Tuple[float, wp.vec3]:
       best = wp.length_sq(diff)
       delta = diff
       normal = n
-  if best < 1.e-18:
+  if best < 1.0e-18:
     return 0.0, normal
   signed = wp.sqrt(best)
   if inside:
@@ -582,16 +582,6 @@ def sdf_grad(
 
 
 @wp.func
-def _mesh_trial_bound(mesh: MeshData, p: wp.vec3, b: float, intersection: bool) -> float:
-  # Each box face bounds the signed mesh distance from below, even inside.
-  # Both max(a,b) and a+b+abs(max(a,b)) are nondecreasing in a.
-  a = wp.max(wp.abs(p - mesh.center) - mesh.half)
-  if intersection:
-    return wp.max(a, b)
-  return a + b + wp.abs(wp.max(a, b))
-
-
-@wp.func
 def clearance(
   # In:
   type1: int,
@@ -606,18 +596,9 @@ def clearance(
   volume_data2: VolumeData,
   mesh_data1: MeshData,
   mesh_data2: MeshData,
-  can_reject: bool,
-  dist0: float,
-  wolfe: float,
 ) -> float:
-  sdf2 = sdf(GeomType.SDF, p2, s2, sdf_type2, volume_data2, mesh_data2)
-  # Only rejected backtracking trials may use a bound. The minimum
-  # step is unconditional, so it always needs the actual distance.
-  if can_reject and type1 == GeomType.MESH and mesh_data1.valid:
-    lower = _mesh_trial_bound(mesh_data1, p1, sdf2, sfd_intersection)
-    if lower - dist0 > wolfe + 1.e-5:
-      return lower
   sdf1 = sdf(type1, p1, s1, sdf_type1, volume_data1, mesh_data1)
+  sdf2 = sdf(GeomType.SDF, p2, s2, sdf_type2, volume_data2, mesh_data2)
   if sfd_intersection:
     return wp.max(sdf1, sdf2)
   else:
@@ -638,21 +619,17 @@ def compute_grad(
   volume_data2: VolumeData,
   mesh_data1: MeshData,
   mesh_data2: MeshData,
-) -> Tuple[wp.vec3, float]:
-  # Share the nearest-feature query between the value and the gradient.
-  if type1 == GeomType.MESH and mesh_data1.valid:
-    A, grad1 = _mesh_distance(mesh_data1, p1)
-  else:
-    A = sdf(type1, p1, params.attr1, sdf_type1, volume_data1, mesh_data1)
-    grad1 = sdf_grad(type1, p1, params.attr1, sdf_type1, volume_data1, mesh_data1)
+) -> wp.vec3:
+  A = sdf(type1, p1, params.attr1, sdf_type1, volume_data1, mesh_data1)
   B = sdf(GeomType.SDF, p2, params.attr2, sdf_type2, volume_data2, mesh_data2)
+  grad1 = sdf_grad(type1, p1, params.attr1, sdf_type1, volume_data1, mesh_data1)
   grad2 = sdf_grad(GeomType.SDF, p2, params.attr2, sdf_type2, volume_data2, mesh_data2)
   grad1_transformed = wp.transpose(params.rel_mat) * grad1
   if sfd_intersection:
     if A > B:
-      return grad1_transformed, wp.max(A, B)
+      return grad1_transformed
     else:
-      return grad2, wp.max(A, B)
+      return grad2
   else:
     gradient = grad2 + grad1_transformed
     max_val = wp.max(A, B)
@@ -662,7 +639,7 @@ def compute_grad(
       max_grad = grad2
     sign = wp.sign(max_val)
     gradient += max_grad * sign
-    return gradient, A + B + wp.abs(max_val)
+    return gradient
 
 
 @wp.func
@@ -688,8 +665,22 @@ def gradient_step(
     alpha = float(2.0)
     x2 = wp.vec3(x[0], x[1], x[2])
     x1 = params.rel_mat * x2 + params.rel_pos
-    grad, dist0 = compute_grad(
+    grad = compute_grad(
       type1, x1, x2, params, sdf_type1, sdf_type2, sfd_intersection, volume_data1, volume_data2, mesh_data1, mesh_data2
+    )
+    dist0 = clearance(
+      type1,
+      x1,
+      x,
+      params.attr1,
+      params.attr2,
+      sdf_type1,
+      sdf_type2,
+      sfd_intersection,
+      volume_data1,
+      volume_data2,
+      mesh_data1,
+      mesh_data2,
     )
     grad_dot = wp.dot(grad, grad)
     if grad_dot < 1e-12:
@@ -713,9 +704,6 @@ def gradient_step(
         volume_data2,
         mesh_data1,
         mesh_data2,
-        alpha > amin,
-        dist0,
-        wolfe,
       )
       if alpha <= amin or (dist - dist0) <= wolfe:
         break
@@ -951,8 +939,6 @@ def _sdf_narrowphase(
     geom_dataid[dataid_setid, g2],
   )
 
-  mesh_data1.center = geom_aabb[aabb_id, g1, 0]
-  mesh_data1.half = geom_aabb[aabb_id, g1, 1]
   mesh_data1.nmeshface = nmeshface
   mesh_data1.mesh_vertadr = mesh_vertadr
   mesh_data1.mesh_vert = mesh_vert

@@ -25,7 +25,6 @@ from mujoco_warp._src.collision_core import contact_params
 from mujoco_warp._src.collision_core import geom_collision_pair
 from mujoco_warp._src.collision_core import geom_collision_pair_from_types
 from mujoco_warp._src.collision_core import write_contact
-from mujoco_warp._src.collision_gjk import GJKResult
 from mujoco_warp._src.collision_gjk import ccd
 from mujoco_warp._src.collision_gjk import epa_phase
 from mujoco_warp._src.collision_gjk import gjk_phase
@@ -716,29 +715,12 @@ def ccd_hfield_kernel_builder(
 
 _CCD_OVERSUBSCRIBE_WAVES = 2
 _CCD_MIN_BLOCKS = 8
-SIMULATOR_MULTICCD_WRITER = "staged"
-
-
-@wp.struct
-class CcdGjkState:
-  needs_epa: int
-  dist: float
-  ncollision: int
-  w1: wp.vec3
-  w2: wp.vec3
-  gjk_result: GJKResult
-  margin1: float
-  margin2: float
-  size1: wp.vec3
-  size2: wp.vec3
-  index1: int
-  index2: int
 
 
 @wp.struct
 class CcdContactBatch:
   ncollision: int
-  dists: wp.vec4
+  dist: float
   witness1: mat43
   witness2: mat43
   frame: wp.mat33
@@ -778,7 +760,7 @@ def _write_ccd_batch(
     write_contact(
       naconmax_in,
       i,
-      batch.dists[i],
+      batch.dist,
       0.5 * (batch.witness1[i] + batch.witness2[i]),
       batch.frame,
       batch.margin,
@@ -872,10 +854,14 @@ def ccd_kernel_builder(
   geomgeomid: int,
   block_dim: int,
   warn_overflow: bool,
-  stage: int = 0,
   deterministic_mode: int = 0,
 ):
   """Kernel builder for non-heightfield CCD collisions (no hfield args)."""
+  mode = wp.DeterministicMode(deterministic_mode)
+  staged = mode != wp.DeterministicMode.NOT_GUARANTEED
+  options = {"deterministic": mode}
+  if staged:
+    options["deterministic_max_records"] = 1
 
   @wp.func
   def eval_ccd_write_contact(
@@ -919,8 +905,6 @@ def ccd_kernel_builder(
     worldid: int,
     nccd_in: wp.array[int],
     collisionid: int,
-    ccd_slots: wp.array[int],
-    ccd_gjk: wp.array[CcdGjkState],
     batches: wp.array[CcdContactBatch],
     margin: float,
     gap: float,
@@ -951,229 +935,169 @@ def ccd_kernel_builder(
       cutoff = 1.0e32
     else:
       cutoff = gap
-    if wp.static(stage == 2):
-      state = ccd_gjk[collisionid]
-      needs_epa = state.needs_epa != 0
-      dist = state.dist
-      ncollision = state.ncollision
-      w1 = state.w1
-      w2 = state.w2
-      gjk_result = state.gjk_result
-      geom1.margin = state.margin1
-      geom2.margin = state.margin2
-      geom1.size = state.size1
-      geom2.size = state.size2
-      geom1.index = state.index1
-      geom2.index = state.index2
-    else:
-      needs_epa, dist, ncollision, w1, w2, gjk_result, geom1, geom2 = gjk_phase(
-        tolerance,
-        cutoff,
-        gjk_iterations,
-        geom1,
-        geom2,
-        geomtype1,
-        geomtype2,
-        geom1.pos,
-        geom2.pos,
-      )
+    needs_epa, dist, ncollision, w1, w2, gjk_result, geom1, geom2 = gjk_phase(
+      tolerance,
+      cutoff,
+      gjk_iterations,
+      geom1,
+      geom2,
+      geomtype1,
+      geomtype2,
+      geom1.pos,
+      geom2.pos,
+    )
 
     ccdid = int(-1)
     multiccd_idx = int(-1)
 
-    if wp.static(stage == 1):
-      # Reserve workspace from GJK once and pass its exact outputs to stage 2
-      # so separate kernel compilations cannot diverge on borderline pairs.
-      state = CcdGjkState()
-      state.needs_epa = wp.where(needs_epa, 1, 0)
-      state.dist = dist
-      state.ncollision = ncollision
-      state.w1 = w1
-      state.w2 = w2
-      state.gjk_result = gjk_result
-      state.margin1 = geom1.margin
-      state.margin2 = geom2.margin
-      state.size1 = geom1.size
-      state.size2 = geom2.size
-      state.index1 = geom1.index
-      state.index2 = geom2.index
-      ccd_gjk[collisionid] = state
-      if needs_epa:
-        ccd_slots[collisionid] = wp.atomic_add(nccd_in, geomgeomid, 1)
-      else:
-        ccd_slots[collisionid] = -1
-    else:
-      if needs_epa:
-        if wp.static(stage == 2):
-          ccdid = ccd_slots[collisionid]
-        else:
-          ccdid = wp.atomic_add(nccd_in, geomgeomid, 1)
-        if ccdid < 0 or ccdid >= naccdmax_in:
-          if wp.static(warn_overflow):
-            wp.printf("CCD overflow - please increase naccdmax to %u\n", ccdid)
-          wp.atomic_or(overflow_out, worldid, OverflowType.CCD)
-          return
-        dist, ncollision, w1, w2, multiccd_idx = epa_phase(
-          tolerance,
-          epa_iterations,
-          gjk_result,
+    if needs_epa:
+      ccdid = wp.atomic_add(nccd_in, geomgeomid, 1)
+      if ccdid >= naccdmax_in:
+        if wp.static(warn_overflow):
+          wp.printf("CCD overflow - please increase naccdmax to %u\n", ccdid)
+        wp.atomic_or(overflow_out, worldid, OverflowType.CCD)
+        return
+      dist, ncollision, w1, w2, multiccd_idx = epa_phase(
+        tolerance,
+        epa_iterations,
+        gjk_result,
+        geom1,
+        geom2,
+        geomtype1,
+        geomtype2,
+        epa_vert_in[ccdid],
+        epa_vert_index_in[ccdid],
+        epa_face_in[ccdid],
+        epa_pr_in[ccdid],
+        epa_norm2_in[ccdid],
+        epa_horizon_in[ccdid],
+        wp.static(warn_overflow),
+        worldid,
+        overflow_out,
+      )
+
+    if dist >= gap and not is_collision_sensor:
+      return
+
+    # CCD operates on margin-inflated shapes (support() inflates each geom by
+    # 0.5 * margin).  The returned dist is therefore relative to the inflated
+    # geometry.  Correct back to the true surface-to-surface distance so that
+    # the constraint pipeline (pos = dist - includemargin) works consistently
+    # with the primitive narrowphase, which reports un-inflated distances.
+    dist += margin
+
+    witness1 = mat43()
+    witness2 = mat43()
+    witness1[0] = w1
+    witness2[0] = w2
+
+    if wp.static(
+      (use_multiccd or (geomtype1 == GeomType.BOX and geomtype2 == GeomType.BOX))
+      and (geomtype1 == GeomType.BOX or geomtype1 == GeomType.MESH)
+      and (geomtype2 == GeomType.BOX or geomtype2 == GeomType.MESH)
+    ):
+      if wp.static(geomtype1 == GeomType.MESH):
+        # verify that geom1 mesh data is present for multicontact
+        if geom1.mesh_polyadr < 0:
+          multiccd_idx = -1
+
+      if wp.static(geomtype2 == GeomType.MESH):
+        # verify that geom2 mesh data is present for multicontact
+        if geom2.mesh_polyadr < 0:
+          multiccd_idx = -1
+
+      if multiccd_idx > -1:
+        ncollision, witness1, witness2 = multicontact(
+          multiccd_polygon_in[ccdid],
+          multiccd_clipped_in[ccdid],
+          multiccd_pnormal_in[ccdid],
+          multiccd_pdist_in[ccdid],
+          multiccd_idx1_in[ccdid],
+          multiccd_idx2_in[ccdid],
+          multiccd_n1_in[ccdid],
+          multiccd_n2_in[ccdid],
+          multiccd_endvert_in[ccdid],
+          multiccd_face1_in[ccdid],
+          multiccd_face2_in[ccdid],
+          epa_vert_in[ccdid],
+          epa_vert_index_in[ccdid],
+          epa_face_in[ccdid, multiccd_idx],
+          w1,
+          w2,
           geom1,
           geom2,
           geomtype1,
           geomtype2,
-          epa_vert_in[ccdid],
-          epa_vert_index_in[ccdid],
-          epa_face_in[ccdid],
-          epa_pr_in[ccdid],
-          epa_norm2_in[ccdid],
-          epa_horizon_in[ccdid],
-          wp.static(warn_overflow),
-          worldid,
-          overflow_out,
         )
 
-      if dist >= gap and not is_collision_sensor:
-        return
+    condim, friction, solref, solreffriction, solimp = contact_material_params(
+      geom_condim,
+      geom_priority,
+      geom_solmix,
+      geom_solref,
+      geom_solimp,
+      geom_friction,
+      pair_dim,
+      pair_solref,
+      pair_solreffriction,
+      pair_solimp,
+      pair_friction,
+      geoms,
+      pairid[0],
+      worldid,
+    )
 
-      # CCD operates on margin-inflated shapes (support() inflates each geom by
-      # 0.5 * margin).  The returned dist is therefore relative to the inflated
-      # geometry.  Correct back to the true surface-to-surface distance so that
-      # the constraint pipeline (pos = dist - includemargin) works consistently
-      # with the primitive narrowphase, which reports un-inflated distances.
-      dist += margin
+    frame = make_frame(witness1[0] - witness2[0])
+    if is_collision_sensor:
+      frame *= -1.0
+      geoms = wp.vec2i(geoms[1], geoms[0])
 
-      witness1 = mat43()
-      witness2 = mat43()
-      witness1[0] = w1
-      witness2[0] = w2
-      dists = wp.vec4()
-      dists[0] = dist
-      normal = w1 - w2
-      if multiccd_idx >= 0:
-        # EPA stores its direction in Minkowski space. World-space witnesses
-        # can round to the same point on a shallow contact.
-        normal = epa_pr_in[ccdid, multiccd_idx]
-
-      if wp.static(
-        (use_multiccd or (geomtype1 == GeomType.BOX and geomtype2 == GeomType.BOX))
-        and (geomtype1 == GeomType.BOX or geomtype1 == GeomType.MESH)
-        and (geomtype2 == GeomType.BOX or geomtype2 == GeomType.MESH)
-      ):
-        if wp.static(geomtype1 == GeomType.MESH):
-          # verify that geom1 mesh data is present for multicontact
-          if geom1.mesh_polyadr < 0:
-            multiccd_idx = -1
-
-        if wp.static(geomtype2 == GeomType.MESH):
-          # verify that geom2 mesh data is present for multicontact
-          if geom2.mesh_polyadr < 0:
-            multiccd_idx = -1
-
-        if multiccd_idx > -1:
-          ncollision, witness1, witness2, dists, normal = multicontact(
-            multiccd_polygon_in[ccdid],
-            multiccd_clipped_in[ccdid],
-            multiccd_pnormal_in[ccdid],
-            multiccd_pdist_in[ccdid],
-            multiccd_idx1_in[ccdid],
-            multiccd_idx2_in[ccdid],
-            multiccd_n1_in[ccdid],
-            multiccd_n2_in[ccdid],
-            multiccd_endvert_in[ccdid],
-            multiccd_face1_in[ccdid],
-            multiccd_face2_in[ccdid],
-            epa_vert_in[ccdid],
-            epa_vert_index_in[ccdid],
-            epa_face_in[ccdid, multiccd_idx],
-            w1,
-            w2,
-            dist,
-            geom1,
-            geom2,
-            geomtype1,
-            geomtype2,
-          )
-          if ncollision < 1:
-            # Clipping removed every corner. Keep the original EPA contact.
-            ncollision = 1
-            witness1[0] = w1
-            witness2[0] = w2
-            dists[0] = dist
-            normal = epa_pr_in[ccdid, multiccd_idx]
-
-      condim, friction, solref, solreffriction, solimp = contact_material_params(
-        geom_condim,
-        geom_priority,
-        geom_solmix,
-        geom_solref,
-        geom_solimp,
-        geom_friction,
-        pair_dim,
-        pair_solref,
-        pair_solreffriction,
-        pair_solimp,
-        pair_friction,
-        geoms,
-        pairid[0],
-        worldid,
+    batch = CcdContactBatch()
+    batch.ncollision = ncollision
+    batch.dist = dist
+    batch.witness1 = witness1
+    batch.witness2 = witness2
+    batch.frame = frame
+    batch.margin = margin
+    batch.gap = gap
+    batch.condim = condim
+    batch.friction = friction
+    batch.solref = solref
+    batch.solreffriction = solreffriction
+    batch.solimp = solimp
+    batch.geoms = geoms
+    batch.pairid = pairid
+    batch.worldid = worldid
+    if wp.static(staged):
+      batches[collisionid] = batch
+    else:
+      _write_ccd_batch(
+        batch,
+        naconmax_in,
+        contact_dist_out,
+        contact_pos_out,
+        contact_frame_out,
+        contact_includemargin_out,
+        contact_friction_out,
+        contact_solref_out,
+        contact_solreffriction_out,
+        contact_solimp_out,
+        contact_dim_out,
+        contact_geom_out,
+        contact_efc_address_out,
+        contact_worldid_out,
+        contact_type_out,
+        contact_geomcollisionid_out,
+        nacon_out,
       )
 
-      frame = make_frame(normal)
-      if is_collision_sensor:
-        frame *= -1.0
-        geoms = wp.vec2i(geoms[1], geoms[0])
-
-      batch = CcdContactBatch()
-      batch.ncollision = ncollision
-      batch.dists = dists
-      batch.witness1 = witness1
-      batch.witness2 = witness2
-      batch.frame = frame
-      batch.margin = margin
-      batch.gap = gap
-      batch.condim = condim
-      batch.friction = friction
-      batch.solref = solref
-      batch.solreffriction = solreffriction
-      batch.solimp = solimp
-      batch.geoms = geoms
-      batch.pairid = pairid
-      batch.worldid = worldid
-      if wp.static(stage == 2):
-        batches[collisionid] = batch
-      else:
-        _write_ccd_batch(
-          batch,
-          naconmax_in,
-          contact_dist_out,
-          contact_pos_out,
-          contact_frame_out,
-          contact_includemargin_out,
-          contact_friction_out,
-          contact_solref_out,
-          contact_solreffriction_out,
-          contact_solimp_out,
-          contact_dim_out,
-          contact_geom_out,
-          contact_efc_address_out,
-          contact_worldid_out,
-          contact_type_out,
-          contact_geomcollisionid_out,
-          nacon_out,
-        )
-
-
-  mode = wp.DeterministicMode(deterministic_mode)
-  module_options = {"deterministic": mode}
-  if stage == 1 and mode != wp.DeterministicMode.NOT_GUARANTEED:
-    module_options["deterministic_max_records"] = 1
-
+  # runs convex collision on a set of geom pairs to recover contact info (non-heightfield)
   @wp.kernel(
     module="unique",
     enable_backward=False,
     grid_stride=False,
     launch_bounds=(block_dim, _CCD_MIN_BLOCKS),
-    module_options=module_options,
+    module_options=options,
   )
   def ccd_kernel(
     # Model:
@@ -1239,8 +1163,6 @@ def ccd_kernel_builder(
     multiccd_face1_in: wp.array2d[wp.vec3],
     multiccd_face2_in: wp.array2d[wp.vec3],
     nccd_in: wp.array[int],
-    ccd_slots: wp.array[int],
-    ccd_gjk: wp.array[CcdGjkState],
     batches: wp.array[CcdContactBatch],
     # Data out:
     contact_dist_out: wp.array[float],
@@ -1263,7 +1185,7 @@ def ccd_kernel_builder(
   ):
     tid = wp.tid()
     for collisionid in range(tid, wp.min(ncollision_in[0], naconmax_in), grid_stride_in):
-      if wp.static(stage == 2):
+      if wp.static(staged):
         batches[collisionid] = CcdContactBatch()
       geoms = collision_pair_in[collisionid]
       g1 = geoms[0]
@@ -1347,8 +1269,6 @@ def ccd_kernel_builder(
         worldid,
         nccd_in,
         collisionid,
-        ccd_slots,
-        ccd_gjk,
         batches,
         margin,
         gap,
@@ -1562,39 +1482,36 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
   # multiccd_face2: contact face
   multiccd_face2 = wp.empty(shape=(d.naccdmax, npolygonmax), dtype=wp.vec3)
 
-  # One stream-ordered workspace shared by the geometry pair launches.
-  staged_slots = None
-  staged_gjk = None
-  staged_contacts = None
-
+  # Warp suppresses workspace writes while counting deterministic reservations.
+  # EPA needs those writes to compute the number of contacts. Reserve its scratch
+  # slot here and emit the resulting contacts separately in candidate order.
+  mode = int(wp.config.deterministic)
+  staged = mode != int(wp.DeterministicMode.NOT_GUARANTEED)
+  batches = None
   for geom_pair in collision_table:
     g1 = geom_pair[0].value
     g2 = geom_pair[1].value
     count, geomgeomid = _pair_count(g1, g2)
     if g1 != GeomType.HFIELD and g2 != GeomType.HFIELD and count:
-      det_mode = int(wp.config.deterministic)
-      deterministic = det_mode != int(wp.DeterministicMode.NOT_GUARANTEED)
-      if deterministic:
-        if staged_slots is None:
-          staged_slots = wp.empty(d.naconmax, dtype=int)
-          staged_gjk = wp.empty(d.naconmax, dtype=CcdGjkState)
-          staged_contacts = wp.empty(d.naconmax, dtype=CcdContactBatch)
-        ccd_grid = d.naconmax
-      else:
-        ccd_k = ccd_kernel_builder(
-          g1,
-          g2,
-          m.opt.ccd_iterations,
-          epa_iterations,
-          use_multiccd,
-          geomgeomid,
-          m.block_dim.convex_ccd,
-          bool(m.opt.warn_overflow),
-          0,
-          det_mode,
-        )
-        ccd_grid = _ccd_grid_size(ccd_k, d.naconmax, d.ncollision.device)
-      inputs = [
+      ccd_k = ccd_kernel_builder(
+        g1,
+        g2,
+        m.opt.ccd_iterations,
+        epa_iterations,
+        use_multiccd,
+        geomgeomid,
+        m.block_dim.convex_ccd,
+        bool(m.opt.warn_overflow),
+        mode,
+      )
+      if staged and batches is None:
+        batches = wp.empty(d.naconmax, dtype=CcdContactBatch)
+      ccd_grid = d.naconmax if staged else _ccd_grid_size(ccd_k, d.naconmax, d.ncollision.device)
+      wp.launch(
+        ccd_k,
+        dim=ccd_grid,
+        block_dim=m.block_dim.convex_ccd,
+        inputs=[
           m.opt.ccd_tolerance,
           m.geom_type,
           m.geom_condim,
@@ -1655,29 +1572,14 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
           multiccd_face1,
           multiccd_face2,
           nccd,
-          staged_slots,
-          staged_gjk,
-          staged_contacts,
-        ]
-      if deterministic:
-        # Warp's reservation count pass suppresses writes. EPA depends on
-        # writes to its own workspace, so it cannot share a two-pass kernel
-        # with either workspace allocation or output contact reservation.
-        for stage in (1, 2):
-          staged_kernel = ccd_kernel_builder(
-            g1, g2, m.opt.ccd_iterations, epa_iterations, use_multiccd,
-            geomgeomid, m.block_dim.convex_ccd, bool(m.opt.warn_overflow), stage, det_mode,
-          )
-          wp.launch(
-            staged_kernel, dim=ccd_grid, block_dim=m.block_dim.convex_ccd,
-            inputs=inputs, outputs=contact_outputs + [d.overflow],
-          )
+          batches,
+        ],
+        outputs=contact_outputs + [d.overflow],
+      )
+      if staged:
         wp.launch(
-          _ccd_emit_batch(det_mode), dim=ccd_grid,
-          inputs=[staged_contacts, d.ncollision, d.naconmax], outputs=contact_outputs,
-        )
-      else:
-        wp.launch(
-          ccd_k, dim=ccd_grid, block_dim=m.block_dim.convex_ccd,
-          inputs=inputs, outputs=contact_outputs + [d.overflow],
+          _ccd_emit_batch(mode),
+          dim=d.naconmax,
+          inputs=[batches, d.ncollision, d.naconmax],
+          outputs=contact_outputs,
         )

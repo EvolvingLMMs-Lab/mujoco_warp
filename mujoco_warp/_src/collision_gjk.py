@@ -43,9 +43,8 @@ MIN_DIST4 = 1e-17
 # minimal tolerance for EPA
 MIN_EPATOL = 1e-7
 
-FACE_TOL = wp.static(math.cos(0.01))
-EDGE_TOL = wp.static(math.sin(0.01))
-SIMULATOR_MULTICCD_ABI_VERSION = 2
+FACE_TOL = wp.static(math.cos(0.0016))
+EDGE_TOL = wp.static(math.sin(0.0016))
 
 # tolarance used by multicontact for intersecting a plane and a line segment
 INTERSECT_TOL = 0.0000003
@@ -1928,48 +1927,6 @@ def _plane_intersect(pn: wp.vec3, pd: float, a: wp.vec3, b: wp.vec3) -> float:
   return (pd - wp.dot(pn, a)) / dot
 
 
-@wp.func
-def _witness_on_face(v: wp.vec3, p: wp.vec3, n: wp.vec3, dir: wp.vec3) -> Tuple[wp.vec3, wp.vec3, float]:
-  d = v - p
-  dist = wp.dot(d, n)
-  w1 = v - dir * wp.abs(dist)
-  w2 = v
-  return w1, w2, dist
-
-
-@wp.func
-def _clip_segment(
-  face: wp.array[wp.vec3],
-  nface: int,
-  segment: wp.array[wp.vec3],
-  n: wp.vec3,
-  endpoints_out: wp.array[wp.vec3],
-) -> int:
-  # Clip the open segment once per side plane.
-  p = segment[0]
-  q = segment[1]
-  for e in range(nface):
-    a = face[e]
-    side_normal = wp.cross(face[(e + 1) % nface] - a, n)
-    dp = wp.dot(p - a, side_normal)
-    dq = wp.dot(q - a, side_normal)
-    inside_p = dp > -1e-10
-    inside_q = dq > -1e-10
-    if not inside_p and not inside_q:
-      return 0
-    if inside_p != inside_q:
-      t = wp.clamp(dp / (dp - dq), 0.0, 1.0)
-      intersection = p + t * (q - p)
-      if inside_p:
-        q = intersection
-      else:
-        p = intersection
-
-  endpoints_out[0] = p
-  endpoints_out[1] = q
-  return 2
-
-
 # clip a polygon against another polygon
 @wp.func
 def _polygon_clip(
@@ -1985,110 +1942,108 @@ def _polygon_clip(
   # Out:
   polygon_out: wp.array[wp.vec3],
   clipped_out: wp.array[wp.vec3],
-) -> Tuple[int, mat43, mat43, wp.vec4]:
+) -> Tuple[int, mat43, mat43]:
   witness1 = mat43()
   witness2 = mat43()
-  dists = wp.vec4()
 
   # clipping face needs to be at least a triangle
   if nface1 < 3:
-    return 0, witness1, witness2, dists
+    return 0, witness1, witness2
 
+  # compute plane normal and distance to plane for each vertex
+  pn = plane_normal
+  pd = plane_dist
+  for i in range(nface1 - 1):
+    pdi, pni = _plane_normal(face1[i], face1[i + 1], n)
+    pd[i] = pdi
+    pn[i] = pni
+  pdi, pni = _plane_normal(face1[nface1 - 1], face1[0], n)
+  pd[nface1 - 1] = pdi
+  pn[nface1 - 1] = pni
+
+  # reserve 2 * max_sides as max sides for a clipped polygon
   npolygon = nface2
-  if nface2 == 2:
-    npolygon = _clip_segment(face1, nface1, face2, n, polygon_out)
-  else:
-    # compute plane normal and distance to plane for each vertex
-    pn = plane_normal
-    pd = plane_dist
-    for i in range(nface1 - 1):
-      pdi, pni = _plane_normal(face1[i], face1[i + 1], n)
-      pd[i] = pdi
-      pn[i] = pni
-    pdi, pni = _plane_normal(face1[nface1 - 1], face1[0], n)
-    pd[nface1 - 1] = pdi
-    pn[nface1 - 1] = pni
+  nclipped = int(0)
 
-    # reserve 2 * max_sides as max sides for a clipped polygon
-    nclipped = int(0)
+  for i in range(nface2):
+    polygon_out[i] = face2[i]
 
-    for i in range(nface2):
-      polygon_out[i] = face2[i]
+  # clip the polygon by one edge e at a time
+  for e in range(nface1):
+    for i in range(npolygon):
+      # get edge PQ of the polygon
+      P = polygon_out[i]
+      Q = polygon_out[(i + 1) % npolygon]
 
-    # clip the polygon by one edge e at a time
-    for e in range(nface1):
-      for i in range(npolygon):
-        # get edge PQ of the polygon
-        P = polygon_out[i]
-        Q = polygon_out[(i + 1) % npolygon]
+      # determine if P and Q are in the halfspace of the clipping edge
+      inside1 = _halfspace(face1[e], pn[e], P)
+      inside2 = _halfspace(face1[e], pn[e], Q)
 
-        # determine if P and Q are in the halfspace of the clipping edge
-        inside1 = _halfspace(face1[e], pn[e], P)
-        inside2 = _halfspace(face1[e], pn[e], Q)
+      # PQ entirely outside the clipping edge, skip
+      if not inside1 and not inside2:
+        continue
 
-        # PQ entirely outside the clipping edge, skip
-        if not inside1 and not inside2:
-          continue
+      # edge PQ is inside the clipping edge, add Q
+      if inside1 and inside2:
+        clipped_out[nclipped] = Q
+        nclipped += 1
+        continue
 
-        # edge PQ is inside the clipping edge, add Q
-        if inside1 and inside2:
-          clipped_out[nclipped] = Q
-          nclipped += 1
-          continue
+      # add new vertex to clipped polygon where PQ intersects the clipping edge
+      t = _plane_intersect(pn[e], pd[e], P, Q)
+      if t > -INTERSECT_TOL and t < 1.0 + INTERSECT_TOL:
+        t = wp.clamp(t, 0.0, 1.0)
+        clipped_out[nclipped] = P + t * (Q - P)
+        nclipped += 1
 
-        # add new vertex to clipped polygon where PQ intersects the clipping edge
-        t = _plane_intersect(pn[e], pd[e], P, Q)
-        if t > -INTERSECT_TOL and t < 1.0 + INTERSECT_TOL:
-          t = wp.clamp(t, 0.0, 1.0)
-          clipped_out[nclipped] = P + t * (Q - P)
-          nclipped += 1
+      # add Q as PQ is now back inside the clipping edge
+      if inside2:
+        clipped_out[nclipped] = Q
+        nclipped += 1
 
-        # add Q as PQ is now back inside the clipping edge
-        if inside2:
-          clipped_out[nclipped] = Q
-          nclipped += 1
-
-      # swap clipped and polygon
-      tmp = polygon_out
-      polygon_out = clipped_out
-      clipped_out = tmp
-      npolygon = nclipped
-      nclipped = 0
-
-  # prune out vertices with positive distance from the face
-  m = int(npolygon)
-  npolygon = int(0)
-  for i in range(m):
-    if wp.dot(polygon_out[i] - face1[0], n) <= 0.0:
-      if npolygon != i:
-        polygon_out[npolygon] = polygon_out[i]
-      npolygon += 1
+    # swap clipped and polygon
+    tmp = polygon_out
+    polygon_out = clipped_out
+    clipped_out = tmp
+    npolygon = nclipped
+    nclipped = 0
 
   if npolygon < 1:
-    return 0, witness1, witness2, dists
+    return 0, witness1, witness2
 
-  # A segment can collapse to a point where it grazes the clipping face.
-  if nface2 == 2 and npolygon == 2:
-    delta = polygon_out[1] - polygon_out[0]
-    if wp.dot(delta, delta) <= 1e-12:
-      npolygon = 1
+  # if the face is an edge, remove potential duplicates
+  if nface2 == 2 and npolygon > 2:
+    best1 = int(0)
+    best2 = int(1)
+    max_d = float(0.0)
+    for i in range(npolygon):
+      polygon_out_i = polygon_out[i]
+      for j in range(i + 1, npolygon):
+        diff = polygon_out[j] - polygon_out_i
+        d2 = wp.dot(diff, diff)
+        if d2 > max_d:
+          max_d = d2
+          best1 = i
+          best2 = j
+
+    witness2[0] = polygon_out[best1]
+    witness1[0] = witness2[0] - dir
+    witness2[1] = polygon_out[best2]
+    witness1[1] = witness2[1] - dir
+    return 2, witness1, witness2
 
   if npolygon > 4:
     quad = _polygon_quad(polygon_out, npolygon)
     for i in range(4):
-      w1, w2, d = _witness_on_face(polygon_out[quad[i]], face1[0], n, dir)
-      witness1[i] = w1
-      witness2[i] = w2
-      dists[i] = d
-    return 4, witness1, witness2, dists
+      witness2[i] = polygon_out[quad[i]]
+      witness1[i] = witness2[i] - dir
+    return 4, witness1, witness2
 
   # no pruning needed
   for i in range(npolygon):
-    w1, w2, d = _witness_on_face(polygon_out[i], face1[0], n, dir)
-    witness1[i] = w1
-    witness2[i] = w2
-    dists[i] = d
-  return npolygon, witness1, witness2, dists
+    witness2[i] = polygon_out[i]
+    witness1[i] = witness2[i] - dir
+  return npolygon, witness1, witness2
 
 
 @wp.func
@@ -2127,18 +2082,15 @@ def multicontact(
   epa_face: int,
   x1: wp.vec3,
   x2: wp.vec3,
-  dist: float,
   geom1: Geom,
   geom2: Geom,
   geomtype1: int,
   geomtype2: int,
-) -> Tuple[int, mat43, mat43, wp.vec4, wp.vec3]:
+) -> Tuple[int, mat43, mat43]:
   witness1 = mat43()
   witness2 = mat43()
-  dists = wp.vec4()
   witness1[0] = x1
   witness2[0] = x2
-  dists[0] = dist
 
   if geomtype1 == GeomType.MESH:
     vert = geom1.vert
@@ -2236,7 +2188,7 @@ def multicontact(
         )
       nres, res = _aligned_face_edge(n1, nnorms1, n2, nnorms2)
       if not nres:
-        return 0, witness1, witness2, dists, wp.vec3(0.0)
+        return 1, witness1, witness2
       is_edge_contact_geom1 = 1
 
     # check if face-edge collision
@@ -2268,11 +2220,11 @@ def multicontact(
         )
       nres, res = _aligned_face_edge(n2, nnorms2, n1, nnorms1)
       if not nres:
-        return 0, witness1, witness2, dists, wp.vec3(0.0)
+        return 1, witness1, witness2
       is_edge_contact_geom2 = 1
     else:
       # no multi-contact
-      return 0, witness1, witness2, dists, wp.vec3(0.0)
+      return 1, witness1, witness2
 
   i = res[0]
   j = res[1]
@@ -2318,29 +2270,24 @@ def multicontact(
         face2,
       )
 
-  # epa_phase only enables multicontact at zero margin, so the recovered
-  # faces and edge endpoints give surface-to-surface distances directly.
   # face1 is an edge; clip face1 against face2
   if is_edge_contact_geom1:
-    nclipped, clipped1, clipped2, d = _polygon_clip(
-      plane_normal, plane_dist, face2, nface2, face1, nface1, n2[j], -n2[j], polygon, clipped
+    approx_dir = -wp.norm_l2(dir) * n2[j]
+    nclipped, clipped1, clipped2 = _polygon_clip(
+      plane_normal, plane_dist, face2, nface2, face1, nface1, n2[j], approx_dir, polygon, clipped
     )
     # the faces were flipped in calling _polygon_clip so we need to flip them back
-    return nclipped, clipped2, clipped1, d, -n2[j]
+    return nclipped, clipped2, clipped1
 
   # face2 is an edge; clip face2 against face1
   if is_edge_contact_geom2:
-    nclipped, clipped1, clipped2, d = _polygon_clip(
-      plane_normal, plane_dist, face1, nface1, face2, nface2, n1[j], -n1[j], polygon, clipped
-    )
-    return nclipped, clipped1, clipped2, d, n1[j]
+    approx_dir = -wp.norm_l2(dir) * n1[j]
+    return _polygon_clip(plane_normal, plane_dist, face1, nface1, face2, nface2, n1[j], approx_dir, polygon, clipped)
 
-  # Face-face witnesses are reconstructed along -n2, so return that normal
-  # directly to avoid subtracting nearly coincident world-space witnesses.
-  nclipped, clipped1, clipped2, d = _polygon_clip(
-    plane_normal, plane_dist, face1, nface1, face2, nface2, n1[i], n2[j], polygon, clipped
-  )
-  return nclipped, clipped1, clipped2, d, -n2[j]
+  # face-face collision
+  approx_dir = wp.norm_l2(dir) * n2[j]
+
+  return _polygon_clip(plane_normal, plane_dist, face1, nface1, face2, nface2, n1[i], approx_dir, polygon, clipped)
 
 
 @wp.func

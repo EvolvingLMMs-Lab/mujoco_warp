@@ -213,7 +213,7 @@ def _geom_dist(
     )
 
     if multiccd and idx >= 0:
-      nclipped, witness1, witness2, _dists, _normal = multicontact(
+      ncon, witness1, witness2 = multicontact(
         polygon,
         clipped,
         pnormal,
@@ -230,21 +230,20 @@ def _geom_dist(
         face[idx],
         x1,
         x2,
-        dist,
         geom1,
         geom2,
         geomtype1,
         geomtype2,
       )
-      if nclipped > 0:
-        ncon = nclipped
-        x1 = witness1[0]
-        x2 = witness2[0]
-
-    dist_out[0] = dist
-    ncon_out[0] = ncon
-    pos_out[0] = x1
-    pos_out[1] = x2
+      dist_out[0] = dist
+      ncon_out[0] = ncon
+      pos_out[0] = witness1[0]
+      pos_out[1] = witness2[0]
+    else:
+      dist_out[0] = dist
+      ncon_out[0] = ncon
+      pos_out[0] = x1
+      pos_out[1] = x2
 
   dist_out = wp.array(shape=(1,), dtype=float)
   ncon_out = wp.array(shape=(1,), dtype=int)
