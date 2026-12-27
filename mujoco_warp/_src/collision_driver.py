@@ -371,12 +371,60 @@ def _add_geom_pair(
   collision_worldid_out[pairid] = worldid
 
 
+SIMPOOL_GEOM_MASK_VERSION = 2
+_SAP_SENTINEL = 3.4028234663852886e+38
+
+
+def _validate_simpool_masks(
+  m: Model,
+  nworld: int,
+) -> tuple[Optional[wp.array], Optional[wp.array], Optional[wp.array], int]:
+  geom_enabled = getattr(m, "simpool_geom_enabled", None)
+  active_geom_id = getattr(m, "simpool_active_geom_id", None)
+  enabled_count = getattr(m, "simpool_enabled_count", None)
+  if (active_geom_id is None) != (enabled_count is None):
+    raise ValueError("simpool_active_geom_id and simpool_enabled_count must be set together")
+  if active_geom_id is not None and geom_enabled is None:
+    raise ValueError("simpool_geom_enabled is required when compact SAP metadata is set")
+  device = m.geom_pos.device
+  if geom_enabled is not None:
+    if (
+      geom_enabled.ndim != 2
+      or geom_enabled.shape != (nworld, m.ngeom)
+      or geom_enabled.dtype != wp.uint8
+      or not geom_enabled.is_contiguous
+      or geom_enabled.device != device
+    ):
+      raise ValueError("invalid simpool_geom_enabled array")
+  if active_geom_id is not None:
+    if (
+      active_geom_id.ndim != 2
+      or active_geom_id.shape[0] != nworld
+      or not 1 <= active_geom_id.shape[1] <= m.ngeom
+      or active_geom_id.dtype != wp.int32
+      or not active_geom_id.is_contiguous
+      or active_geom_id.device != device
+    ):
+      raise ValueError("invalid simpool_active_geom_id array")
+    if (
+      enabled_count.ndim != 1
+      or enabled_count.shape != (nworld,)
+      or enabled_count.dtype != wp.int32
+      or not enabled_count.is_contiguous
+      or enabled_count.device != device
+    ):
+      raise ValueError("invalid simpool_enabled_count array")
+    return geom_enabled, active_geom_id, enabled_count, int(active_geom_id.shape[1])
+  return geom_enabled, None, None, int(m.ngeom)
+
+
 @cache_kernel
-def _sap_project(opt_broadphase: int):
+def _sap_project(opt_broadphase: int, compact: bool = False):
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def sap_project(
     # Model:
     ngeom: int,
+    width: int,
     geom_rbound: wp.array2d[float],
     geom_margin: wp.array2d[float],
     geom_gap: wp.array2d[float],
@@ -385,39 +433,97 @@ def _sap_project(opt_broadphase: int):
     nworld_in: int,
     # In:
     direction_in: wp.vec3,
+    active_geom_id_in: wp.array2d[int],
+    enabled_count_in: wp.array[int],
     # Out:
     projection_lower_out: wp.array2d[float],
     projection_upper_out: wp.array2d[float],
     sort_index_out: wp.array2d[int],
-    segmented_index_out: wp.array[int],
+    segment_start_out: wp.array[int],
+    segment_end_out: wp.array[int],
   ):
-    worldid, geomid = wp.tid()
+    worldid, slotid = wp.tid()
 
-    xpos = geom_xpos_in[worldid, geomid]
-    rbound = geom_rbound[worldid % geom_rbound.shape[0], geomid]
-
-    if rbound == 0.0:
-      # geom is a plane
-      rbound = MJ_MAXVAL
-
-    radius = rbound + geom_margin[worldid % geom_margin.shape[0], geomid] + geom_gap[worldid % geom_gap.shape[0], geomid]
-    center = wp.dot(direction_in, xpos)
-
-    sort_index_out[worldid, geomid] = geomid
-    if not wp.isnan(center):
-      projection_lower_out[worldid, geomid] = center - radius
-      projection_upper_out[worldid, geomid] = center + radius
+    if wp.static(compact):
+      count = wp.min(wp.max(enabled_count_in[worldid], 0), width)
+      if wp.static(opt_broadphase == BroadphaseType.SAP_SEGMENTED):
+        if slotid == 0:
+          base = worldid * width
+          segment_start_out[worldid] = base
+          segment_end_out[worldid] = base + count
+      sort_index_out[worldid, slotid] = slotid
+      if slotid >= count:
+        projection_lower_out[worldid, slotid] = _SAP_SENTINEL
+        projection_upper_out[worldid, slotid] = _SAP_SENTINEL
+        return
+      geomid = active_geom_id_in[worldid, slotid]
+      if geomid < 0 or geomid >= ngeom:
+        projection_lower_out[worldid, slotid] = MJ_MAXVAL
+        projection_upper_out[worldid, slotid] = MJ_MAXVAL
+        return
+      xpos = geom_xpos_in[worldid, geomid]
+      rbound = geom_rbound[worldid % geom_rbound.shape[0], geomid]
+      if rbound == 0.0:
+        # geom is a plane
+        rbound = MJ_MAXVAL
+      radius = rbound + geom_margin[worldid % geom_margin.shape[0], geomid] + geom_gap[worldid % geom_gap.shape[0], geomid]
+      center = wp.dot(direction_in, xpos)
+      lower = center - radius
+      upper = center + radius
+      if wp.isfinite(lower) and wp.isfinite(upper) and lower < _SAP_SENTINEL:
+        projection_lower_out[worldid, slotid] = lower
+        projection_upper_out[worldid, slotid] = upper
+      else:
+        projection_lower_out[worldid, slotid] = MJ_MAXVAL
+        projection_upper_out[worldid, slotid] = MJ_MAXVAL
     else:
-      projection_lower_out[worldid, geomid] = MJ_MAXVAL
-      projection_upper_out[worldid, geomid] = MJ_MAXVAL
+      geomid = slotid
+      xpos = geom_xpos_in[worldid, geomid]
+      rbound = geom_rbound[worldid % geom_rbound.shape[0], geomid]
 
-    if wp.static(opt_broadphase == BroadphaseType.SAP_SEGMENTED):
-      if geomid == 0:
-        segmented_index_out[worldid] = worldid * ngeom
-        if worldid == nworld_in - 1:
-          segmented_index_out[nworld_in] = nworld_in * ngeom
+      if rbound == 0.0:
+        # geom is a plane
+        rbound = MJ_MAXVAL
+
+      radius = rbound + geom_margin[worldid % geom_margin.shape[0], geomid] + geom_gap[worldid % geom_gap.shape[0], geomid]
+      center = wp.dot(direction_in, xpos)
+
+      sort_index_out[worldid, geomid] = geomid
+      if not wp.isnan(center):
+        projection_lower_out[worldid, geomid] = center - radius
+        projection_upper_out[worldid, geomid] = center + radius
+      else:
+        projection_lower_out[worldid, geomid] = MJ_MAXVAL
+        projection_upper_out[worldid, geomid] = MJ_MAXVAL
+
+      if wp.static(opt_broadphase == BroadphaseType.SAP_SEGMENTED):
+        if geomid == 0:
+          segment_start_out[worldid] = worldid * ngeom
+          if worldid == nworld_in - 1:
+            segment_start_out[nworld_in] = nworld_in * ngeom
 
   return sap_project
+
+
+@wp.kernel(enable_backward=False)
+def _sap_range_compact(
+  width: int,
+  enabled_count_in: wp.array[int],
+  lower_in: wp.array2d[float],
+  upper_in: wp.array2d[float],
+  sort_index_in: wp.array2d[int],
+  range_out: wp.array2d[int],
+):
+  worldid, sortedid = wp.tid()
+  count = wp.min(wp.max(enabled_count_in[worldid], 0), width)
+  if count <= 1 or sortedid >= count - 1:
+    range_out[worldid, sortedid] = 0
+    return
+  idx = sort_index_in[worldid, sortedid]
+  upper = upper_in[worldid, idx]
+  limit = _sap_binary_search(lower_in[worldid], upper, sortedid + 1, count)
+  limit = wp.min(count - 1, limit)
+  range_out[worldid, sortedid] = limit - sortedid
 
 
 _INT32_MAX = (1 << 31) - 1
@@ -476,6 +582,8 @@ def _sap_broadphase(
   ngeom_gap: int,
   enable_sleep: bool = False,
   incremental: bool = False,
+  masked: bool = False,
+  compact: bool = False,
   deterministic_mode: int = 0,
   deterministic_bound: int = 0,
 ):
@@ -488,12 +596,15 @@ def _sap_broadphase(
   def kernel(
     # Model:
     ngeom: int,
+    width: int,
     geom_type: wp.array[int],
     geom_bodyid: wp.array[int],
     geom_aabb: wp.array3d[wp.vec3],
     geom_rbound: wp.array2d[float],
     geom_margin: wp.array2d[float],
     geom_gap: wp.array2d[float],
+    geom_enabled: wp.array2d[wp.uint8],
+    active_geom_id_in: wp.array2d[int],
     nxn_pairid: wp.array[wp.vec2i],
     # Data in:
     geom_xpos_in: wp.array2d[wp.vec3],
@@ -515,11 +626,11 @@ def _sap_broadphase(
   ):
     worldid, localid = wp.tid()
 
-    base = worldid * ngeom
+    base = worldid * width
     world_start = 0
     if base > 0:
       world_start = cumulative_sum_in[base - 1]
-    world_end = cumulative_sum_in[base + ngeom - 1]
+    world_end = cumulative_sum_in[base + width - 1]
     world_count = world_end - world_start
     if localid >= world_count:
       return
@@ -533,7 +644,7 @@ def _sap_broadphase(
         offset += nsweep_in
 
       # binary search to find current and next geom pair indices
-      i = _sap_binary_search(cumulative_sum_in, worldgeomid, base, base + ngeom)
+      i = _sap_binary_search(cumulative_sum_in, worldgeomid, base, base + width)
       prev_sum = 0
       if i > 0:
         prev_sum = cumulative_sum_in[i - 1]
@@ -542,9 +653,17 @@ def _sap_broadphase(
       i -= base
       j -= base
 
-      # get geom indices and swap if necessary
-      geom1 = sort_index_in[worldid, i]
-      geom2 = sort_index_in[worldid, j]
+      # get geom indices (compact slot indices translate to physical geom IDs)
+      s1 = sort_index_in[worldid, i]
+      s2 = sort_index_in[worldid, j]
+      if wp.static(compact):
+        geom1 = active_geom_id_in[worldid, s1]
+        geom2 = active_geom_id_in[worldid, s2]
+        if geom1 < 0 or geom1 >= ngeom or geom2 < 0 or geom2 >= ngeom or geom1 == geom2:
+          continue
+      else:
+        geom1 = s1
+        geom2 = s2
 
       # find linear index of (geom1, geom2) in upper triangular nxn_pairid
       if geom2 < geom1:
@@ -554,6 +673,9 @@ def _sap_broadphase(
       pairid = nxn_pairid[idx]
       if pairid[0] < -1 and pairid[1] < 0:
         continue
+      if wp.static(masked):
+        if geom_enabled[worldid, geom1] == 0 or geom_enabled[worldid, geom2] == 0:
+          continue
 
       if wp.static(enable_sleep):
         b1 = geom_bodyid[geom1]
@@ -655,10 +777,14 @@ def sap_broadphase(
   not allowed inside a conditional body. The incremental filter in the sweep kernel still
   restricts the emitted pairs to those involving newly-awakened bodies.
   """
-  nworldgeom = d.nworld * m.ngeom
+  geom_enabled, active_geom_id, enabled_count, width = _validate_simpool_masks(m, d.nworld)
+  compact = active_geom_id is not None
+  nworldwidth = d.nworld * width
   incremental = awake_prev is not None
   awake_prev_in = awake_prev if awake_prev is not None else d.body_awake
   enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
+  det_mode, _bound, det_bound = _sap_deterministic_spec(width)
+  _check_sap_int32_bounds(d.nworld, width, det_bound, ngeom=m.ngeom)
 
   # TODO(team): direction
 
@@ -666,61 +792,103 @@ def sap_broadphase(
   direction = wp.vec3(0.5935, 0.7790, 0.1235)
   direction = wp.normalize(direction)
 
-  projection_lower = wp.empty((d.nworld, m.ngeom, 2), dtype=float)
-  projection_upper = wp.empty((d.nworld, m.ngeom), dtype=float)
-  sort_index = wp.empty((d.nworld, m.ngeom, 2), dtype=int)
-  range_ = wp.empty((d.nworld, m.ngeom), dtype=int)
-  cumulative_sum = wp.empty((d.nworld, m.ngeom), dtype=int)
-  segmented_index = wp.empty(d.nworld + 1 if m.opt.broadphase == BroadphaseType.SAP_SEGMENTED else 0, dtype=int)
+  is_segmented = m.opt.broadphase == BroadphaseType.SAP_SEGMENTED
+  lower_rows = 2 * d.nworld if is_segmented else d.nworld
+  projection_lower = wp.empty((lower_rows, width), dtype=float)
+  projection_upper = wp.empty((d.nworld, width), dtype=float)
+  sort_index = wp.empty((lower_rows, width), dtype=int)
+  range_ = wp.empty((d.nworld, width), dtype=int)
+  cumulative_sum = wp.empty((d.nworld, width), dtype=int)
+  if is_segmented:
+    if compact:
+      segment_start = wp.empty(d.nworld, dtype=int)
+      segment_end = wp.empty(d.nworld, dtype=int)
+    else:
+      segment_start = wp.empty(d.nworld + 1, dtype=int)
+      segment_end = wp.empty(0, dtype=int)
+  else:
+    segment_start = wp.empty(0, dtype=int)
+    segment_end = wp.empty(0, dtype=int)
 
   wp.launch(
-    kernel=_sap_project(m.opt.broadphase),
-    dim=(d.nworld, m.ngeom),
-    inputs=[m.ngeom, m.geom_rbound, m.geom_margin, m.geom_gap, d.geom_xpos, d.nworld, direction],
+    kernel=_sap_project(m.opt.broadphase, compact),
+    dim=(d.nworld, width),
+    inputs=[
+      m.ngeom,
+      width,
+      m.geom_rbound,
+      m.geom_margin,
+      m.geom_gap,
+      d.geom_xpos,
+      d.nworld,
+      direction,
+      active_geom_id,
+      enabled_count,
+    ],
     outputs=[
-      projection_lower.reshape((-1, m.ngeom)),
+      projection_lower,
       projection_upper,
-      sort_index.reshape((-1, m.ngeom)),
-      segmented_index,
+      sort_index,
+      segment_start,
+      segment_end,
     ],
   )
 
   if m.opt.broadphase == BroadphaseType.SAP_TILE:
     wp.launch_tiled(
-      kernel=_segmented_sort(m.ngeom),
+      kernel=_segmented_sort(width),
       dim=d.nworld,
-      inputs=[projection_lower.reshape((-1, m.ngeom)), sort_index.reshape((-1, m.ngeom))],
-      outputs=[projection_lower.reshape((-1, m.ngeom)), sort_index.reshape((-1, m.ngeom))],
+      inputs=[projection_lower, sort_index],
+      outputs=[projection_lower, sort_index],
       block_dim=m.block_dim.segmented_sort,
+    )
+  elif compact:
+    wp.utils.segmented_sort_pairs(
+      projection_lower, sort_index, nworldwidth, segment_start, segment_end
     )
   else:
     wp.utils.segmented_sort_pairs(
-      projection_lower.reshape((-1, m.ngeom)), sort_index.reshape((-1, m.ngeom)), nworldgeom, segmented_index
+      projection_lower, sort_index, nworldwidth, segment_start
     )
 
-  wp.launch(
-    kernel=sap_range,
-    dim=(d.nworld, m.ngeom),
-    inputs=[m.ngeom, projection_lower.reshape((-1, m.ngeom)), projection_upper, sort_index.reshape((-1, m.ngeom))],
-    outputs=[range_],
-  )
+  if compact:
+    wp.launch(
+      kernel=_sap_range_compact,
+      dim=(d.nworld, width),
+      inputs=[width, enabled_count, projection_lower, projection_upper, sort_index],
+      outputs=[range_],
+    )
+  else:
+    wp.launch(
+      kernel=sap_range,
+      dim=(d.nworld, width),
+      inputs=[width, projection_lower, projection_upper, sort_index],
+      outputs=[range_],
+    )
 
   # scan is used for load balancing among the threads
   wp.utils.array_scan(range_.reshape(-1), cumulative_sum.reshape(-1), True)
+  scan_out = getattr(m, "simpool_sap_cumulative_sum", None)
+  if scan_out is not None:
+    if (
+      scan_out.ndim != 2
+      or scan_out.shape != (d.nworld, width)
+      or scan_out.dtype != wp.int32
+      or not scan_out.is_contiguous
+      or scan_out.device != cumulative_sum.device
+    ):
+      raise ValueError("invalid simpool_sap_cumulative_sum diagnostic array")
+    wp.copy(scan_out.reshape(-1), cumulative_sum.reshape(-1))
 
   # Sweep each world independently so its emitted pair order does not depend
   # on d.nworld or neighbor worlds, and specialize per-thread deterministic records.
-  det_mode, _bound, det_bound = _sap_deterministic_spec(m.ngeom)
-  _check_sap_int32_bounds(d.nworld, m.ngeom, det_bound, ngeom=m.ngeom)
-  nsweep = 5 * m.ngeom
-  kernel = _sap_broadphase(
-    m.opt.broadphase_filter,
-    m.geom_aabb.shape[0],
-    m.geom_rbound.shape[0],
-    m.geom_margin.shape[0],
-    m.geom_gap.shape[0],
+  nsweep = 5 * width
+  kernel = _sap_broadphase_kernel(
+    m,
     enable_sleep,
     incremental,
+    geom_enabled is not None,
+    compact,
     det_mode,
     det_bound,
   )
@@ -729,25 +897,128 @@ def sap_broadphase(
     dim=(d.nworld, nsweep),
     inputs=[
       m.ngeom,
+      width,
       m.geom_type,
       m.geom_bodyid,
       m.geom_aabb,
       m.geom_rbound,
       m.geom_margin,
       m.geom_gap,
+      geom_enabled,
+      active_geom_id,
       m.nxn_pairid,
       d.geom_xpos,
       d.geom_xmat,
       d.body_awake,
       d.nworld,
       d.naconmax,
-      sort_index.reshape((-1, m.ngeom)),
+      sort_index,
       cumulative_sum.reshape(-1),
       nsweep,
       awake_prev_in,
     ],
     outputs=[d.ncollision, ctx.collision_pair, ctx.collision_pairid, ctx.collision_worldid],
   )
+
+
+def _sap_broadphase_kernel(
+  m: Model,
+  enable_sleep: bool,
+  incremental: bool,
+  masked: bool,
+  compact: bool,
+  det_mode: int,
+  det_bound: int,
+):
+  return _sap_broadphase(
+    m.opt.broadphase_filter,
+    m.geom_aabb.shape[0],
+    m.geom_rbound.shape[0],
+    m.geom_margin.shape[0],
+    m.geom_gap.shape[0],
+    enable_sleep,
+    incremental,
+    masked,
+    compact,
+    det_mode,
+    det_bound,
+  )
+
+
+def _nxn_broadphase_kernel(
+  m: Model,
+  enable_sleep: bool,
+  incremental: bool,
+  masked: bool,
+  det_mode: Optional[int] = None,
+):
+  if det_mode is None:
+    det_mode = int(wp.config.deterministic)
+  return _nxn_broadphase(
+    m.opt.broadphase_filter,
+    m.geom_aabb.shape[0],
+    m.geom_rbound.shape[0],
+    m.geom_margin.shape[0],
+    m.geom_gap.shape[0],
+    enable_sleep,
+    incremental,
+    masked,
+    det_mode,
+  )
+
+
+def warm_simpool_sap(m: Model, nworld: Optional[int] = None) -> None:
+  """Compile and load the exact broadphase kernels for this pool before graph capture."""
+  if nworld is None:
+    mask = getattr(m, "simpool_geom_enabled", None)
+    active = getattr(m, "simpool_active_geom_id", None)
+    if active is not None:
+      nworld = int(active.shape[0])
+    elif mask is not None:
+      nworld = int(mask.shape[0])
+    else:
+      nworld = 1
+  geom_enabled, active_geom_id, _enabled_count, width = _validate_simpool_masks(m, nworld)
+  compact = active_geom_id is not None
+  enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
+  passes = (False, True) if enable_sleep else (False,)
+  device = m.geom_pos.device
+  with wp.ScopedDevice(device):
+    if m.opt.broadphase == BroadphaseType.NXN:
+      det_mode = int(wp.config.deterministic)
+      for inc in passes:
+        k = _nxn_broadphase_kernel(m, enable_sleep, inc, geom_enabled is not None, det_mode)
+        wp.load_module(module=k.module, device=device)
+      return
+    det_mode, _bound, det_bound = _sap_deterministic_spec(width)
+    _check_sap_int32_bounds(nworld, width, det_bound, ngeom=m.ngeom)
+    wp.load_module(module=_sap_project(m.opt.broadphase, compact).module, device=device)
+    if compact:
+      wp.load_module(module=_sap_range_compact.module, device=device)
+    else:
+      wp.load_module(module=sap_range.module, device=device)
+    if m.opt.broadphase == BroadphaseType.SAP_TILE:
+      tmp_keys = wp.zeros((1, width), dtype=float, device=device)
+      tmp_vals = wp.zeros((1, width), dtype=int, device=device)
+      wp.launch_tiled(
+        kernel=_segmented_sort(width),
+        dim=1,
+        inputs=[tmp_keys, tmp_vals],
+        outputs=[tmp_keys, tmp_vals],
+        block_dim=m.block_dim.segmented_sort,
+        device=device,
+      )
+    for inc in passes:
+      bp = _sap_broadphase_kernel(
+        m,
+        enable_sleep,
+        inc,
+        geom_enabled is not None,
+        compact,
+        det_mode,
+        det_bound,
+      )
+      wp.load_module(module=bp.module, device=device)
 
 
 @cache_kernel
@@ -759,8 +1030,15 @@ def _nxn_broadphase(
   ngeom_gap: int,
   enable_sleep: bool = False,
   incremental: bool = False,
+  masked: bool = False,
+  deterministic_mode: int = 0,
 ):
-  @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
+  mode = wp.DeterministicMode(deterministic_mode)
+  module_options = {"deterministic": mode}
+  if mode != wp.DeterministicMode.NOT_GUARANTEED:
+    module_options["deterministic_max_records"] = 1
+
+  @wp.kernel(module="unique", enable_backward=False, grid_stride=False, module_options=module_options)
   def kernel(
     # Model:
     geom_type: wp.array[int],
@@ -769,6 +1047,7 @@ def _nxn_broadphase(
     geom_rbound: wp.array2d[float],
     geom_margin: wp.array2d[float],
     geom_gap: wp.array2d[float],
+    geom_enabled: wp.array2d[wp.uint8],
     nxn_geom_pair: wp.array[wp.vec2i],
     nxn_pairid: wp.array[wp.vec2i],
     # Data in:
@@ -790,6 +1069,10 @@ def _nxn_broadphase(
     geom = nxn_geom_pair[elementid]
     geom1 = geom[0]
     geom2 = geom[1]
+
+    if wp.static(masked):
+      if geom_enabled[worldid, geom1] == 0 or geom_enabled[worldid, geom2] == 0:
+        return
 
     if wp.static(enable_sleep):
       b1 = geom_bodyid[geom1]
@@ -879,6 +1162,7 @@ def nxn_broadphase(
   wholesale on steps where nothing woke; otherwise it runs unconditionally and the per-pair filter
   restricts the emitted pairs.
   """
+  geom_enabled, _active_geom_id, _enabled_count, _width = _validate_simpool_masks(m, d.nworld)
   enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
   incremental = awake_prev is not None
   awake_prev_in = awake_prev if awake_prev is not None else d.body_awake
@@ -893,14 +1177,11 @@ def nxn_broadphase(
 
   def _launch():
     wp.launch(
-      _nxn_broadphase(
-        m.opt.broadphase_filter,
-        m.geom_aabb.shape[0],
-        m.geom_rbound.shape[0],
-        m.geom_margin.shape[0],
-        m.geom_gap.shape[0],
+      _nxn_broadphase_kernel(
+        m,
         enable_sleep,
         incremental,
+        geom_enabled is not None,
       ),
       dim=(d.nworld, m.nxn_geom_pair_filtered.shape[0]),
       inputs=[
@@ -910,6 +1191,7 @@ def nxn_broadphase(
         m.geom_rbound,
         m.geom_margin,
         m.geom_gap,
+        geom_enabled,
         m.nxn_geom_pair_filtered,
         m.nxn_pairid_filtered,
         d.geom_xpos,
