@@ -2441,6 +2441,17 @@ def _update_gradient_JTDAJ_dense_tiled(nv_pad: int, tile_size: int, njmax: int, 
 
 
 @wp.func
+def _elliptic_rank_one_scale(mu: float, n: float, t: float) -> float:
+  # The caller already bounds the tangent norm t away from zero. Clamping
+  # t**3 separately weakens only the rank-one term near the apex and can
+  # make the Hessian indefinite. In the middle zone n/t stays bounded.
+  ttt = t * t * t
+  if ttt < types.MJ_MINVAL:
+    return (mu * (n / t)) / (t * t)
+  return mu * (n / ttt)
+
+
+@wp.func
 def _elliptic_hessian_entry_from_projections(
   # In:
   dm: float,
@@ -2547,12 +2558,11 @@ def _update_gradient_JTCJ_dense(
         tangent_dot += z1 * z2
 
     t = wp.max(wp.sqrt(tt), types.MJ_MINVAL)
-    ttt = wp.max(t * t * t, types.MJ_MINVAL)
     mu_tinv = math.safe_div(mu, t)
     h = _elliptic_hessian_entry_from_projections(
       dm,
       mu_tinv,
-      mu * math.safe_div(n, ttt),
+      _elliptic_rank_one_scale(mu, n, t),
       mu2 - n * mu_tinv,
       z01,
       z02,
@@ -2837,9 +2847,8 @@ def _JTDACJ_sparse(compact: bool, cone_type: types.ConeType, max_condim: int):
           tt += u * u
 
       t = wp.max(wp.sqrt(tt), types.MJ_MINVAL)
-      ttt = wp.max(t * t * t, types.MJ_MINVAL)
       mu_over_t = math.safe_div(mu, t)
-      mu_n_over_ttt = mu * math.safe_div(n, ttt)
+      mu_n_over_ttt = _elliptic_rank_one_scale(mu, n, t)
       tangent_diag = mu2 - n * mu_over_t
 
       # Layout: tangent u[1:6], scales[6:12], dm, mu/t, mu*n/t^3, tangent diagonal.
