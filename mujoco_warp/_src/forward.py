@@ -62,10 +62,13 @@ def _next_position(
   qvel_in: wp.array2d[float],
   # In:
   qvel_scale_in: float,
+  world_active: wp.array[bool],
   # Data out:
   qpos_out: wp.array2d[float],
 ):
   worldid, jntid = wp.tid()
+  if world_active and not world_active[worldid]:
+    return
   timestep = opt_timestep[worldid % opt_timestep.shape[0]]
 
   jnttype = jnt_type[jntid]
@@ -123,10 +126,13 @@ def _next_velocity(
   qacc_in: wp.array2d[float],
   # In:
   qacc_scale_in: float,
+  world_active: wp.array[bool],
   # Data out:
   qvel_out: wp.array2d[float],
 ):
   worldid, dofid = wp.tid()
+  if world_active and not world_active[worldid]:
+    return
   timestep = opt_timestep[worldid % opt_timestep.shape[0]]
   qvel_out[worldid, dofid] = qvel_in[worldid, dofid] + qacc_scale_in * qacc_in[worldid, dofid] * timestep
 
@@ -150,10 +156,13 @@ def _next_activation(
   # In:
   act_dot_scale: float,
   limit: bool,
+  world_active: wp.array[bool],
   # Data out:
   act_out: wp.array2d[float],
 ):
   worldid, uid = wp.tid()
+  if world_active and not world_active[worldid]:
+    return
   opt_timestep_id = worldid % opt_timestep.shape[0]
   actuator_dynprm_id = worldid % actuator_dynprm.shape[0]
   actuator_actrange_id = worldid % actuator_actrange.shape[0]
@@ -236,11 +245,14 @@ def _next_time_builder(warn_overflow: bool):
     njmax_nnz_in: int,
     nacon_in: wp.array[int],
     ncollision_in: wp.array[int],
+    world_active: wp.array[bool],
     # Data out:
     time_out: wp.array[float],
     overflow_out: wp.array[int],
   ):
     worldid = wp.tid()
+    if world_active and not world_active[worldid]:
+      return
     time_out[worldid] = time_in[worldid] + opt_timestep[worldid % opt_timestep.shape[0]]
     nefc = nefc_in[worldid]
 
@@ -273,9 +285,16 @@ def _next_time_builder(warn_overflow: bool):
   return _next_time
 
 
+@wp.kernel
+def _warmstart_active(active: wp.array[bool], qacc: wp.array2d[float], out: wp.array2d[float]):
+  worldid, dof = wp.tid()
+  if active[worldid]:
+    out[worldid, dof] = qacc[worldid, dof]
+
+
 def _advance(m: Model, d: Data, qacc: wp.array, qvel: Optional[wp.array] = None):
   """Advance state and time given activation derivatives and acceleration."""
-  # TODO(team): can we assume static timesteps?
+  active = getattr(d, "_world_active", None)
 
   # advance activations
   wp.launch(
@@ -296,6 +315,7 @@ def _advance(m: Model, d: Data, qacc: wp.array, qvel: Optional[wp.array] = None)
       d.actuator_velocity,
       1.0,
       True,
+      active,
     ],
     outputs=[d.act],
   )
@@ -303,7 +323,7 @@ def _advance(m: Model, d: Data, qacc: wp.array, qvel: Optional[wp.array] = None)
   wp.launch(
     _next_velocity,
     dim=(d.nworld, m.nv),
-    inputs=[m.opt.timestep, d.qvel, qacc, 1.0],
+    inputs=[m.opt.timestep, d.qvel, qacc, 1.0, active],
     outputs=[d.qvel],
   )
 
@@ -313,7 +333,7 @@ def _advance(m: Model, d: Data, qacc: wp.array, qvel: Optional[wp.array] = None)
   wp.launch(
     _next_position,
     dim=(d.nworld, m.njnt),
-    inputs=[m.opt.timestep, m.jnt_type, m.jnt_qposadr, m.jnt_dofadr, d.qpos, qvel_in, 1.0],
+    inputs=[m.opt.timestep, m.jnt_type, m.jnt_qposadr, m.jnt_dofadr, d.qpos, qvel_in, 1.0, active],
     outputs=[d.qpos],
   )
 
@@ -336,11 +356,15 @@ def _advance(m: Model, d: Data, qacc: wp.array, qvel: Optional[wp.array] = None)
       d.njmax_nnz,
       d.nacon,
       d.ncollision,
+      active,
     ],
     outputs=[d.time, d.overflow],
   )
 
-  wp.copy(d.qacc_warmstart, d.qacc)
+  if active is None:
+    wp.copy(d.qacc_warmstart, d.qacc)
+  else:
+    wp.launch(_warmstart_active, dim=(d.nworld, m.nv), inputs=[active, d.qacc], outputs=[d.qacc_warmstart])
 
   sleep_enabled = bool(m.opt.enableflags & EnableBit.SLEEP) and not bool(m.opt.disableflags & DisableBit.ISLAND)
   if sleep_enabled:
@@ -429,7 +453,7 @@ def _rk_perturb_state(
   wp.launch(
     _next_position,
     dim=(d.nworld, m.njnt),
-    inputs=[m.opt.timestep, m.jnt_type, m.jnt_qposadr, m.jnt_dofadr, qpos_t0, d.qvel, scale],
+    inputs=[m.opt.timestep, m.jnt_type, m.jnt_qposadr, m.jnt_dofadr, qpos_t0, d.qvel, scale, None],
     outputs=[d.qpos],
   )
 
@@ -437,7 +461,7 @@ def _rk_perturb_state(
   wp.launch(
     _next_velocity,
     dim=(d.nworld, m.nv),
-    inputs=[m.opt.timestep, qvel_t0, d.qacc, scale],
+    inputs=[m.opt.timestep, qvel_t0, d.qacc, scale, None],
     outputs=[d.qvel],
   )
 
@@ -461,6 +485,7 @@ def _rk_perturb_state(
         d.actuator_velocity,
         scale,
         False,
+        None,
       ],
       outputs=[d.act],
     )
