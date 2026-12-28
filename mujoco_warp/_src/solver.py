@@ -3695,6 +3695,14 @@ def solve(m: types.Model, d: types.Data):
     _solve(m, d, ctx)
 
 
+@wp.kernel
+def _skip_paused(active: wp.array[bool], done: wp.array[bool], nsolving: wp.array[int]):
+  worldid = wp.tid()
+  if not active[worldid]:
+    done[worldid] = True
+    wp.atomic_add(nsolving, 0, -1)
+
+
 def _solve(m: types.Model, d: types.Data, ctx: SolverContext, compact: bool = False):
   """Finds forces that satisfy constraints."""
   warmstart = not (m.opt.disableflags & types.DisableBit.WARMSTART)
@@ -3724,6 +3732,10 @@ def _solve(m: types.Model, d: types.Data, ctx: SolverContext, compact: bool = Fa
     )
 
   nsolving = wp.full(shape=(1,), value=d.nworld, dtype=int)
+  active = getattr(d, "_world_active", None)
+  if active is not None:
+    # Keep the graph's termination counter consistent with the done flags.
+    wp.launch(_skip_paused, dim=d.nworld, inputs=[active], outputs=[ctx.done, nsolving])
   if m.opt.iterations != 0 and m.opt.graph_conditional:
     # Note: the iteration kernel (indicated by while_body) is repeatedly launched
     # as long as condition_iteration is not zero.
