@@ -85,7 +85,7 @@ def _elliptic_dense_hessian_reference(m, d, ctx):
       jac[dim] = efc_J[worldid, efcid, : m.nv]
 
     t = max(np.linalg.norm(u[1:]), types.MJ_MINVAL)
-    ttt = max(t * t * t, types.MJ_MINVAL)
+    ttt = t**3
     cone = np.zeros((condim, condim))
     for dim1 in range(condim):
       for dim2 in range(dim1 + 1):
@@ -153,7 +153,7 @@ def _elliptic_sparse_hessian_reference(m, d, ctx):
       jac[dim, cols] = efc_J[worldid, 0, rowadr : rowadr + rownnz]
 
     t = max(np.linalg.norm(u[1:]), types.MJ_MINVAL)
-    ttt = max(t * t * t, types.MJ_MINVAL)
+    ttt = t**3
     cone = np.zeros((condim, condim))
     for dim1 in range(condim):
       for dim2 in range(dim1 + 1):
@@ -808,6 +808,40 @@ class SolverTest(parameterized.TestCase):
     qacc = d.qacc.numpy()[0]
     self.assertTrue(np.all(np.isfinite(qacc)), "Newton solve produced non-finite qacc")
     _assert_eq(qacc, mjd.qacc, "qacc")
+
+  @parameterized.parameters("sparse", "dense")
+  def test_elliptic_hessian_near_apex(self, jacobian):
+    """The cone Hessian is scale invariant along a ray in the middle zone."""
+    xml = f"""
+    <mujoco>
+      <option cone="elliptic" solver="Newton" jacobian="{jacobian}"/>
+      <worldbody>
+        <geom type="plane" size="5 5 .1"/>
+        <body pos="0 0 .02"><freejoint/><geom type="sphere" size=".03" mass=".5"/></body>
+      </worldbody>
+    </mujoco>
+    """
+    mjm, mjd, m, _ = test_data.fixture(xml=xml)
+    mujoco.mj_forward(mjm, mjd)
+    self.assertEqual(mjd.nefc, 3)
+    self.assertEqual(m.is_sparse, jacobian == "sparse")
+    d = mjw.put_data(mjm, mjd)
+    ctx = solver._create_solver_context(m, d)
+    solver.init_context(m, d, ctx, grad=True)
+    d.efc.state.fill_(types.ConstraintState.CONE.value)
+    ray = np.zeros(ctx.Jaref.shape, np.float32)
+    ray[0, :3] = (0.75, 0.6, 0.8)
+    reference = None
+    for scale in (1.0, 1e-5, 1e-6, 1e-12, 1e-15):
+      ctx.Jaref.assign(ray * scale)
+      ctx.done.fill_(False)
+      solver._update_gradient(m, d, ctx)
+      h = np.triu(ctx.h.numpy()[0, : m.nv, : m.nv])
+      if reference is None:
+        reference = h.copy()
+      np.testing.assert_allclose(h, reference, rtol=2e-5, atol=1e-6, err_msg=f"scale={scale}")
+      self.assertGreater(np.linalg.eigvalsh(h, UPLO="U")[0], 0.0)
+      self.assertTrue(np.isfinite(ctx.search.numpy()).all())
 
   def test_elliptic_dense_hessian(self):
     """Structured dense cone contraction matches the reference Hessian."""
